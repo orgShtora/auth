@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createAuth, type AuthApi, type AuthIdentifier, type AuthOptions, type AuthUser, type SessionStore, type StoredSession, type UserStore } from "../src/index.js";
+import { constantTimeEqual, createAuth, isSessionFresh, type AuthApi, type AuthIdentifier, type AuthOptions, type AuthUser, type SessionStore, type StoredSession, type UserStore } from "../src/index.js";
 
 interface TestUser extends AuthUser {
   readonly passwordHash?: string;
@@ -528,6 +528,29 @@ describe("@shtora/auth", () => {
     expect(blocked.status).toBe(401);
     expect(seen).toEqual(["203.0.113.8"]);
   });
+
+  test("applies IP policy on registration and returns accepted without creating user", async () => {
+    const { auth, byEmail } = setup({
+      resolveClientIp(request) {
+        return request.headers.get("x-test-client-ip");
+      },
+      ipPolicy: {
+        async allow({ value }) {
+          return value !== "203.0.113.8";
+        },
+      },
+    });
+    const blocked = await auth.handle(
+      request("/api/auth/register", {
+        method: "POST",
+        headers: { "x-test-client-ip": "203.0.113.8" },
+        body: credentialsBody("blocked-ip@example.test"),
+      }),
+    );
+    expect(blocked.status).toBe(202);
+    expect(await blocked.json()).toEqual({ status: "accepted" });
+    expect(byEmail.has("blocked-ip@example.test")).toBe(false);
+  });
   test("rejects malformed JSON, invalid UTF-8, and invalid or oversized content lengths", async () => {
     const { auth } = setup({ maxRequestBytes: 64 });
     const endpoint = `${origin}/api/auth/register`;
@@ -869,5 +892,32 @@ describe("@shtora/auth", () => {
     const unknown = await auth.createSessionResponse(request("/api/auth/session"), "missing-user");
     expect(unknown.status).toBe(401);
     expect(sessions.size).toBe(1);
+  });
+
+  test("constantTimeEqual securely verifies strings", () => {
+    expect(constantTimeEqual("same-token", "same-token")).toBe(true);
+    expect(constantTimeEqual("token-a", "token-b")).toBe(false);
+    expect(constantTimeEqual("short", "longer-token")).toBe(false);
+    expect(constantTimeEqual("", "")).toBe(true);
+  });
+
+  test("isSessionFresh checks session freshness window accurately", () => {
+    const now = 1_000_000;
+    const session = {
+      user: { id: "user-1", email: "user@example.test" },
+      createdAtMs: now - 30_000, // 30 seconds ago
+      expiresAtMs: now + 3600_000,
+    };
+    expect(isSessionFresh(session, 60, now)).toBe(true); // within 60s
+    expect(isSessionFresh(session, 20, now)).toBe(false); // exceeds 20s
+    expect(isSessionFresh(session, 0, now)).toBe(false); // invalid window
+
+    // Expired session is not fresh
+    const expiredSession = {
+      user: { id: "user-1" },
+      createdAtMs: now - 10_000,
+      expiresAtMs: now - 1_000,
+    };
+    expect(isSessionFresh(expiredSession, 60, now)).toBe(false);
   });
 });

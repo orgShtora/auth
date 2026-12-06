@@ -273,4 +273,33 @@ describe("magic link login", () => {
     expect(state.sent).toHaveLength(0);
     expect(state.actionTokens.size).toBe(0);
   });
+
+  test("confirm preserves the token when rate limited", async () => {
+    let allowed = true;
+    const state = setup(true, {
+      resolveClientIp: () => "192.0.2.1",
+      rateLimiter: {
+        async check() {
+          return { allowed, retryAfterSeconds: 30 };
+        },
+      },
+    });
+    await state.register();
+    await magicLinkRequest(state, EMAIL);
+    const token = state.sent[0]!.token;
+    expect(state.actionTokens.size).toBe(1);
+
+    allowed = false;
+    const limited = await magicLinkConfirm(state, token);
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get("retry-after")).toBe("30");
+    // Token must NOT have been consumed
+    expect(state.actionTokens.size).toBe(1);
+
+    // After rate limit lifts, confirm succeeds with the exact same token
+    allowed = true;
+    const confirmed = await magicLinkConfirm(state, token);
+    expect(confirmed.status).toBe(200);
+    expect(state.actionTokens.size).toBe(0);
+  });
 });

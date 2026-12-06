@@ -21,7 +21,7 @@ The test suite must not depend on external services or production credentials. I
 
 - Add tests for externally observable behavior, security boundaries, and state transitions.
 - Update the README when changing a public API, contract, or supported integration.
-- Keep documentation in English and use concrete, tested examples.
+- Keep all repository text in English, including documentation, comments, examples, tests, templates, and public error messages. Use concrete examples.
 - Avoid generated boilerplate, unused abstractions, and new dependencies without a clear need.
 - Do not commit build output, credentials, real user data, or environment files.
 - For authentication changes, describe the threat or invariant the change addresses and any consumer migration required.

@@ -8,6 +8,21 @@ export type AuthIdentifier =
   | { readonly type: "email"; readonly value: string }
   | { readonly type: "username"; readonly value: string };
 
+/** Safe lifecycle signals for server-side monitoring; identity values and secrets are intentionally omitted. */
+export type AuthEvent =
+  | {
+      readonly type: "registration";
+      readonly outcome: "created" | "duplicate" | "policy_blocked" | "blocked";
+      readonly identifierType: AuthIdentifier["type"];
+      readonly atMs: number;
+    }
+  | {
+      readonly type: "login";
+      readonly outcome: "succeeded" | "rejected" | "mfa_required";
+      readonly identifierType: AuthIdentifier["type"];
+      readonly atMs: number;
+    };
+
 export type RegistrationIdentityMode = "email" | "username" | "both" | "either";
 export type LoginIdentityMode = "email" | "username" | "either";
 
@@ -126,6 +141,8 @@ export interface AuthOptions<User extends AuthUser = AuthUser> {
   passwordReset?: PasswordResetOptions;
   allowedHosts?: readonly string[];
   onError?: (event: { operation: string; error: unknown }) => void | Promise<void>;
+  /** Observe registration and password-login outcomes without receiving credentials or raw identifiers. */
+  onAuthEvent?: (event: AuthEvent) => void | Promise<void>;
   requireOrigin?: boolean;
   basePath?: string;
   cookieName?: string;
@@ -138,6 +155,10 @@ export interface AuthOptions<User extends AuthUser = AuthUser> {
   sessionRotationSeconds?: number;
   /** Return true to reject the password as compromised; runs on registration and password-reset confirmation. */
   passwordBlocklist?: (input: { password: string; request: Request }) => Promise<boolean>;
+  /** Support Bearer token authentication via Authorization: Bearer <token>. Defaults to true. */
+  allowBearer?: boolean;
+  /** Include sessionToken in successful JSON responses for login, magic-link and totp verify. Defaults to false. */
+  exposeSessionToken?: boolean;
   maxRequestBytes?: number;
 }
 
@@ -180,6 +201,10 @@ export interface AuthRateLimiter {
 export type AuthRequestRateLimitAction =
   | "oidc-start"
   | "oidc-callback"
+  | "oauth2-start"
+  | "oauth2-callback"
+  | "steam-start"
+  | "steam-callback"
   | "webauthn-registration-options"
   | "webauthn-registration-verify"
   | "webauthn-authentication-options"

@@ -85,13 +85,6 @@ export function parseOtpCode(value: unknown): string {
   return value;
 }
 
-export function parseRecoveryCode(value: unknown): string {
-  if (typeof value !== "string") throw new RequestError(400, "invalid_request");
-  const normalized = value.toUpperCase().replace(/[ -]/g, "");
-  if (!/^[A-Z2-7]{10}$/.test(normalized)) throw new RequestError(400, "invalid_request");
-  return normalized;
-}
-
 export function parseEmail(value: unknown): string {
   if (typeof value !== "string" || value.length > 254 || !value.includes("@") || /\s/.test(value)) {
     throw new RequestError(400, "invalid_request");

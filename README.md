@@ -126,6 +126,14 @@ Registration accepts `{ email, password }`, `{ username, password }`, both ident
 
 Usernames are 3–32 ASCII letters, digits, `.`, `_`, or `-`; they are canonicalized to lowercase without trimming. The application’s `UserStore.findByIdentifier` must use the same canonical form, and `create` must enforce email/username uniqueness atomically with database constraints. Email input is lowercased; whitespace is rejected. Username syntax excludes `@`, so valid email and username values cannot collide across namespaces. Lookup and rate limiting carry an explicit `"email"`/`"username"` discriminator.
 
+### Duplicate accounts and device risk
+
+Atomic uniqueness of canonical email and username values is the reliable duplicate-account invariant. The package cannot determine whether different email addresses belong to the same person because it does not own user storage. Federated identities should be unique by `(issuer, subject)` in the application’s identity records.
+
+Do not treat a browser fingerprint as proof of identity or use a match as the sole reason to deny registration. Browser and device characteristics can change, be shared, or be manipulated. If a product has a measured promotion-abuse problem, first observe a limited, first-party risk signal and its false-positive rate; then use it to request an additional verification or manual review. Prefer a random, expiring first-party device marker over collecting canvas, WebGL, font, audio, or other hardware characteristics. Disclose the purpose, retain signals only for the measured abuse window, and avoid logging raw values.
+
+`onAuthEvent` can count password registrations and logins as `created`, `duplicate`, `policy_blocked`, `blocked`, `succeeded`, `rejected`, or `mfa_required`. Events contain the identifier type and timestamp, but no email, username, password, token, IP address, or user-agent. Keep the observer fast and avoid adding those values to logs.
+
 `AuthUser` contains an opaque `id` and optional `email`/`username`. The package returns only `id` and present email/username fields; it never spreads adapter fields into a public response. OIDC and WebAuthn continue to map identities through the application’s opaque user ID.
 
 `UserStore` results must contain exactly the configured identity shape before a session is created: email mode requires only email, username mode only username, both requires both, and either requires exactly one. Missing or invalid canonical identifiers fail closed and are reported through `onError`; no partial identity response is issued.
@@ -161,6 +169,18 @@ Known and unknown addresses receive the same request response, though delivery t
 
 `auth.createSessionResponse(request, userId)` creates a package session after an external identity handler has verified its protocol response. It reloads the application user and applies configured host, email, IP, and verification policies. The caller remains responsible for protocol state, CSRF protection, and rate limiting.
 
+### Stable identity keys and account linking
+
+The protocol handler proves control of an external identity; the application decides which local user owns it. Resolve identities by the provider's stable subject and enforce a unique constraint atomically:
+
+| Protocol | Stable identity key | Email use |
+| --- | --- | --- |
+| OIDC | Exact verified `(issuer, subject)` pair | Use only as contact data; trust it as verified only when the verified token says `email_verified: true`. |
+| OAuth 2.0 | Configured provider name plus its stable account ID | Treat as profile/contact data unless the provider explicitly supplies a verified-email signal. |
+| Steam OpenID 2.0 | Steam ID | Use the Steam ID as the identity key; profile names and avatars are display data. |
+
+Look up the stable identity key first, then create or link the local account in one atomic operation. Do not merge accounts solely because their email strings match, even when an email is verified; require proof of control of the existing local account and an explicit linking action. For an already signed-in user, require recent authentication (`getSessionDetails()` with `isSessionFresh()`) before linking or unlinking. Do not allow unlinking the last usable sign-in method. The package creates sessions for resolved local user IDs; it does not create, merge, or link account records.
+
 ## Security and storage contracts
 
 `auth.getSessionDetails(request)` returns the authenticated user with `createdAtMs` and `expiresAtMs` after the same session and policy checks as `getSession()`. Compare `createdAtMs` with an application-defined freshness window before sensitive actions. The package does not enforce step-up authentication on application routes.
@@ -176,15 +196,110 @@ Known and unknown addresses receive the same request response, though delivery t
 - `sessionIdleSeconds` extends the session expiry while the user is active, capped at the absolute `sessionTtlSeconds` lifetime; it requires `sessions.refreshExpiry`, which the package calls only with a later expiry.
 - `sessionRotationSeconds` issues a fresh session token once a session is older than that many seconds; the rotated token arrives in the `Set-Cookie` of the next `/session` response and the previous token is revoked.
 - `passwordBlocklist({ password, request })` runs during registration and password-reset confirmation; returning `true` rejects the password with the generic `400 { "error": "invalid_request" }`.
+- `allowBearer` (defaults to `true`) enables session authentication via the `Authorization: Bearer <token>` header for mobile apps and APIs. Bearer-authenticated requests without browser ambient credentials do not require a same-origin `Origin` header.
+- `exposeSessionToken` (defaults to `false`) returns `{ user, sessionToken }` in the response body of successful login, magic-link and TOTP verification endpoints. Clients can also request the token per-request by sending `X-Auth-Mode: bearer`.
 
 
 ## Optional protocols
 
 ### OIDC
 
-Import `createOidc` and its types from `@shtora/auth/oidc`. Required options are `issuer` (HTTPS issuer URL), `clientId`, an absolute HTTPS `callbackUrl` registered with the provider, a fixed same-origin `successPath`, a persistent `transactions` store, `resolveUser`, `auth`, a trusted `resolveClientIp`, and a `rateLimiter`. `auth` is the `createAuth` result; `resolveUser` maps the verified `{ issuer, subject }` to an application user or `null`.
+Import `createOidc` or provider presets (`createGoogleOidc`, `createMicrosoftOidc`, `createAppleOidc`, `createGitLabOidc`) from `@shtora/auth/oidc`.
+
+Required options are `clientId`, an absolute HTTPS `callbackUrl` registered with the provider, a fixed same-origin `successPath`, a persistent `transactions` store, `resolveUser`, `auth`, a trusted `resolveClientIp`, and a `rateLimiter`. When using generic `createOidc`, also provide an HTTPS `issuer`.
+
+`resolveUser` receives `{ issuer, subject, claims }` with typed claims from the verified ID token.
+
+Provider presets preconfigure discovery endpoints, standard scopes, and typed claims:
+
+```ts
+import { createGoogleOidc } from "@shtora/auth/oidc";
+
+export const googleAuth = createGoogleOidc({
+  clientId: process.env.GOOGLE_CLIENT_ID!,
+  clientSecret: process.env.GOOGLE_CLIENT_SECRET,
+  callbackUrl: "https://app.example.com/api/auth/google/callback",
+  successPath: "/dashboard",
+  transactions,
+  auth,
+  rateLimiter,
+  resolveClientIp,
+  async resolveUser({ issuer, subject, claims }) {
+    // claims has GoogleIdTokenClaims: email, email_verified, name, picture, hd, etc.
+    // Resolve by (issuer, subject); use email only as contact data when verified.
+    return users.findOrCreateByOidc({
+      issuer,
+      subject,
+      email: claims?.email_verified === true ? claims.email : undefined,
+    });
+  },
+});
+```
+
+Available presets and configurations:
+- **Google**: `createGoogleOidc` / `googleOidcConfig` (issuer `https://accounts.google.com`, scope `openid email profile`, claims `GoogleIdTokenClaims`).
+- **Microsoft Entra ID**: `createMicrosoftOidc` / `microsoftOidcConfig` (supports `tenant: "common" | "organizations" | "consumers" | "<tenant-id>"`, issuer `https://login.microsoftonline.com/${tenant}/v2.0`, claims `MicrosoftIdTokenClaims`).
+- **Apple**: `createAppleOidc` / `appleOidcConfig` (issuer `https://appleid.apple.com`, scope `openid email name`, claims `AppleIdTokenClaims`).
+- **GitLab**: `createGitLabOidc` / `gitlabOidcConfig` (defaults to `https://gitlab.com` or custom `instanceUrl`, scope `openid read_user profile email`, claims `GitLabIdTokenClaims`).
+- **Twitch**: `createTwitchOidc` / `twitchOidcConfig` (issuer `https://id.twitch.tv/oauth2`, scope `openid user:read:email`, claims `TwitchIdTokenClaims`).
+- **Slack**: `createSlackOidc` / `slackOidcConfig` (issuer `https://slack.com`, scope `openid profile email`, claims `SlackIdTokenClaims`).
 
 The returned handler accepts GET `/start` and GET `/callback` paths. Mount it at the callback URL's origin and route both paths to it; register the exact callback URL with the identity provider. It uses state, nonce, PKCE, and one-use transaction consumption. Schedule its `cleanupExpired()` method.
+
+### OAuth 2.0 (GitHub, Discord, Spotify)
+
+Import `createOAuth2` or provider presets (`createGitHubOAuth2`, `createDiscordOAuth2`, `createSpotifyOAuth2`) from `@shtora/auth/oauth2`. This module has **zero runtime dependencies** and uses standard Web Crypto with PKCE (S256), state cookie verification, and atomic transaction stores.
+
+```ts
+import { createGitHubOAuth2 } from "@shtora/auth/oauth2";
+
+export const githubAuth = createGitHubOAuth2({
+  clientId: process.env.GITHUB_CLIENT_ID!,
+  clientSecret: process.env.GITHUB_CLIENT_SECRET!,
+  callbackUrl: "https://app.example.com/api/auth/github/callback",
+  successPath: "/dashboard",
+  transactions,
+  auth,
+  rateLimiter,
+  resolveClientIp,
+  async resolveUser({ profile, tokens }) {
+    // profile contains typed GitHubProfile (id, login, name, email, avatar_url, etc.)
+    // Note: private primary emails are automatically resolved via /user/emails when permitted.
+    // Resolve by the stable GitHub id; do not merge an existing account by email alone.
+    return users.findOrCreateByOAuth({ provider: "github", id: String(profile.id), email: profile.email });
+  },
+});
+```
+
+Available presets and configurations:
+- **GitHub**: `createGitHubOAuth2` / `githubOAuth2Config` (scope `read:user user:email`, profile `GitHubProfile`).
+- **Discord**: `createDiscordOAuth2` / `discordOAuth2Config` (scope `identify email`, profile `DiscordProfile`).
+- **Spotify**: `createSpotifyOAuth2` / `spotifyOAuth2Config` (scope `user-read-private user-read-email`, profile `SpotifyProfile`).
+
+Mount the handler at the callback origin responding to GET `/start` and GET `/callback`. Schedule its `cleanupExpired()` method.
+
+### Steam (OpenID 2.0)
+
+Import `createSteamAuth` from `@shtora/auth/steam`. This module has **zero runtime dependencies** and handles Steam Community OpenID 2.0 authentication, cryptographic verification against Steam's `check_authentication` endpoint, and optional player summary retrieval via Steam Web API.
+
+```ts
+import { createSteamAuth } from "@shtora/auth/steam";
+
+export const steamAuth = createSteamAuth({
+  callbackUrl: "https://app.example.com/api/auth/steam/callback",
+  successPath: "/profile",
+  apiKey: process.env.STEAM_WEB_API_KEY, // optional Steam Web API key
+  auth,
+  rateLimiter,
+  resolveClientIp,
+  async resolveUser({ steamId, profile }) {
+    // Resolve by steamId; treat player name and avatar as display data only.
+    return users.findOrCreateBySteam({ steamId, name: profile.player?.personaname });
+  },
+});
+```
+
+Mount the handler at the callback origin responding to GET `/start` and GET `/callback`.
 
 ### WebAuthn and passkeys
 
@@ -194,11 +309,13 @@ Forward POST `/webauthn/registration/options`, `/webauthn/registration/verify`, 
 
 ## Public entry points
 
-- `@shtora/auth`: `createAuth`, the core types for users, credentials, sessions, rate limiting, policies, email verification, password reset, TOTP, and magic link login, and the TOTP primitives `verifyTotp`, `createTotpSecret`, `createRecoveryCodes`, `createOtpauthUri`, `base32Encode`, `base32Decode`, and `normalizeRecoveryCode`.
-- `@shtora/auth/oidc`: `createOidc` and OIDC configuration, transaction-store, and handler types.
+- `@shtora/auth`: `createAuth`, `isSessionFresh`, `readBearerToken`, `extractSessionToken`, `readSessionToken`, the core types for users, credentials, sessions, rate limiting, policies, email verification, password reset, TOTP, and magic link login, and the TOTP primitives `verifyTotp`, `createTotpSecret`, `createRecoveryCodes`, `createOtpauthUri`, `base32Encode`, `base32Decode`, `constantTimeEqual`, and `normalizeRecoveryCode`.
+- `@shtora/auth/oidc`: `createOidc`, provider presets (`createGoogleOidc`, `createMicrosoftOidc`, `createAppleOidc`, `createGitLabOidc`, `createTwitchOidc`, `createSlackOidc`), configuration helpers (`googleOidcConfig`, `microsoftOidcConfig`, `appleOidcConfig`, `gitlabOidcConfig`, `twitchOidcConfig`, `slackOidcConfig`), typed claims (`GoogleIdTokenClaims`, `MicrosoftIdTokenClaims`, `AppleIdTokenClaims`, `GitLabIdTokenClaims`, `TwitchIdTokenClaims`, `SlackIdTokenClaims`), and OIDC transaction-store, configuration, and handler types.
+- `@shtora/auth/oauth2`: `createOAuth2`, provider presets (`createGitHubOAuth2`, `createDiscordOAuth2`, `createSpotifyOAuth2`), configuration helpers (`githubOAuth2Config`, `discordOAuth2Config`, `spotifyOAuth2Config`), typed profiles (`GitHubProfile`, `DiscordProfile`, `SpotifyProfile`), and OAuth2 transaction-store, tokens, configuration, and handler types.
+- `@shtora/auth/steam`: `createSteamAuth` and Steam configuration, profile, player summary, and handler types.
 - `@shtora/auth/webauthn`: `createWebAuthn` and WebAuthn challenge-store, credential-store, options, and user types.
 
-Install `openid-client` for `@shtora/auth/oidc` and `@simplewebauthn/server` for `@shtora/auth/webauthn`; these optional peer dependencies are not needed by the core entry point.
+Install `openid-client` for `@shtora/auth/oidc` and `@simplewebauthn/server` for `@shtora/auth/webauthn`. The core entry point, `@shtora/auth/oauth2`, and `@shtora/auth/steam` require zero external dependencies.
 
 
 

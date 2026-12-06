@@ -19,7 +19,13 @@ export interface OidcHandler {
   cleanupExpired(): Promise<void>;
 }
 
-export interface OidcConfig<User extends AuthUser> {
+export interface OidcIdentity<Claims = Record<string, unknown>> {
+  readonly issuer: string;
+  readonly subject: string;
+  readonly claims?: Claims;
+}
+
+export interface OidcConfig<User extends AuthUser, Claims = Record<string, unknown>> {
   readonly issuer: string;
   readonly clientId: string;
   readonly clientSecret?: string;
@@ -28,7 +34,7 @@ export interface OidcConfig<User extends AuthUser> {
   /** Fixed same-origin path after success, e.g. "/account". */
   readonly successPath: string;
   readonly transactions: OidcTransactionStore;
-  readonly resolveUser: (identity: { issuer: string; subject: string }) => Promise<User | null>;
+  readonly resolveUser: (identity: OidcIdentity<Claims>) => Promise<User | null>;
   readonly auth: Pick<AuthApi, "createSessionResponse">;
   readonly resolveClientIp: (request: Request) => string | null | Promise<string | null>;
   readonly rateLimiter: AuthRequestRateLimiter;
@@ -43,7 +49,7 @@ const stateCookieName = (state: string): string | null =>
 const defaultTtlSeconds = 600;
 
 /** Creates a Web-Request handler for GET /start and GET /callback. */
-export function createOidc<User extends AuthUser>(options: OidcConfig<User>): OidcHandler {
+export function createOidc<User extends AuthUser, Claims = Record<string, unknown>>(options: OidcConfig<User, Claims>): OidcHandler {
   const issuerUrl = new URL(options.issuer);
   const callbackUrl = new URL(options.callbackUrl);
   if (issuerUrl.protocol !== "https:" || issuerUrl.username || issuerUrl.password || issuerUrl.search || issuerUrl.hash) {
@@ -162,8 +168,13 @@ export function createOidc<User extends AuthUser>(options: OidcConfig<User>): Oi
           { redirect_uri: options.callbackUrl },
         );
         const claims = tokens.claims();
-        if (!claims?.sub || claims.iss !== issuerUrl.href) return failure(headers);
-        const user = await options.resolveUser({ issuer: claims.iss, subject: claims.sub });
+        const normalizeIssuer = (iss: string): string => iss.replace(/\/+$/, "");
+        if (!claims?.sub || normalizeIssuer(claims.iss) !== normalizeIssuer(issuerUrl.href)) return failure(headers);
+        const user = await options.resolveUser({
+          issuer: claims.iss,
+          subject: claims.sub,
+          claims: claims as unknown as Claims,
+        });
         if (!user) return failure(headers);
         const sessionResponse = await options.auth.createSessionResponse(request, user.id);
         if (sessionResponse.status !== 200) {
@@ -223,4 +234,234 @@ export function createOidc<User extends AuthUser>(options: OidcConfig<User>): Oi
       }
     },
   });
+}
+
+export type BaseOidcPresetOptions<User extends AuthUser, Claims> = Omit<
+  OidcConfig<User, Claims>,
+  "issuer" | "scope"
+> & {
+  readonly scope?: string;
+};
+
+// ==========================================
+// Google OIDC Preset
+// ==========================================
+
+export interface GoogleIdTokenClaims {
+  readonly sub: string;
+  readonly iss: string;
+  readonly email?: string;
+  readonly email_verified?: boolean;
+  readonly name?: string;
+  readonly picture?: string;
+  readonly given_name?: string;
+  readonly family_name?: string;
+  readonly locale?: string;
+  readonly hd?: string;
+  readonly [key: string]: unknown;
+}
+
+export type GoogleOidcOptions<User extends AuthUser> = BaseOidcPresetOptions<User, GoogleIdTokenClaims>;
+
+export function googleOidcConfig<User extends AuthUser>(
+  options: GoogleOidcOptions<User>,
+): OidcConfig<User, GoogleIdTokenClaims> {
+  return {
+    ...options,
+    issuer: "https://accounts.google.com",
+    scope: options.scope ?? "openid email profile",
+  };
+}
+
+export function createGoogleOidc<User extends AuthUser>(
+  options: GoogleOidcOptions<User>,
+): OidcHandler {
+  return createOidc(googleOidcConfig(options));
+}
+
+// ==========================================
+// Microsoft Entra ID (Azure AD) OIDC Preset
+// ==========================================
+
+export interface MicrosoftIdTokenClaims {
+  readonly sub: string;
+  readonly iss: string;
+  readonly email?: string;
+  readonly preferred_username?: string;
+  readonly name?: string;
+  readonly oid?: string;
+  readonly tid?: string;
+  readonly [key: string]: unknown;
+}
+
+export type MicrosoftOidcOptions<User extends AuthUser> = BaseOidcPresetOptions<User, MicrosoftIdTokenClaims> & {
+  /**
+   * Microsoft tenant.
+   * "common": any Microsoft account (personal or work/school).
+   * "organizations": work or school accounts only.
+   * "consumers": personal accounts only.
+   * Or pass your specific Azure Tenant UUID.
+   * Defaults to "common".
+   */
+  readonly tenant?: "common" | "organizations" | "consumers" | string;
+};
+
+export function microsoftOidcConfig<User extends AuthUser>(
+  options: MicrosoftOidcOptions<User>,
+): OidcConfig<User, MicrosoftIdTokenClaims> {
+  const tenant = options.tenant ?? "common";
+  const { tenant: _, ...rest } = options;
+  return {
+    ...rest,
+    issuer: `https://login.microsoftonline.com/${tenant}/v2.0`,
+    scope: options.scope ?? "openid email profile",
+  };
+}
+
+export function createMicrosoftOidc<User extends AuthUser>(
+  options: MicrosoftOidcOptions<User>,
+): OidcHandler {
+  return createOidc(microsoftOidcConfig(options));
+}
+
+// ==========================================
+// Apple OIDC Preset
+// ==========================================
+
+export interface AppleIdTokenClaims {
+  readonly sub: string;
+  readonly iss: string;
+  readonly email?: string;
+  readonly email_verified?: boolean | "true" | "false";
+  readonly is_private_email?: boolean | "true" | "false";
+  readonly [key: string]: unknown;
+}
+
+export type AppleOidcOptions<User extends AuthUser> = BaseOidcPresetOptions<User, AppleIdTokenClaims>;
+
+export function appleOidcConfig<User extends AuthUser>(
+  options: AppleOidcOptions<User>,
+): OidcConfig<User, AppleIdTokenClaims> {
+  return {
+    ...options,
+    issuer: "https://appleid.apple.com",
+    scope: options.scope ?? "openid email name",
+  };
+}
+
+export function createAppleOidc<User extends AuthUser>(
+  options: AppleOidcOptions<User>,
+): OidcHandler {
+  return createOidc(appleOidcConfig(options));
+}
+
+// ==========================================
+// GitLab OIDC Preset
+// ==========================================
+
+export interface GitLabIdTokenClaims {
+  readonly sub: string;
+  readonly iss: string;
+  readonly email?: string;
+  readonly email_verified?: boolean;
+  readonly name?: string;
+  readonly nickname?: string;
+  readonly picture?: string;
+  readonly [key: string]: unknown;
+}
+
+export type GitLabOidcOptions<User extends AuthUser> = BaseOidcPresetOptions<User, GitLabIdTokenClaims> & {
+  /**
+   * Self-hosted GitLab URL.
+   * Defaults to "https://gitlab.com".
+   */
+  readonly instanceUrl?: string;
+};
+
+export function gitlabOidcConfig<User extends AuthUser>(
+  options: GitLabOidcOptions<User>,
+): OidcConfig<User, GitLabIdTokenClaims> {
+  const instanceUrl = options.instanceUrl ?? "https://gitlab.com";
+  const { instanceUrl: _, ...rest } = options;
+  return {
+    ...rest,
+    issuer: instanceUrl.replace(/\/+$/, ""),
+    scope: options.scope ?? "openid read_user profile email",
+  };
+}
+
+export function createGitLabOidc<User extends AuthUser>(
+  options: GitLabOidcOptions<User>,
+): OidcHandler {
+  return createOidc(gitlabOidcConfig(options));
+}
+
+// ==========================================
+// Twitch OIDC Preset
+// ==========================================
+
+export interface TwitchIdTokenClaims {
+  readonly sub: string;
+  readonly iss: string;
+  readonly preferred_username?: string;
+  readonly email?: string;
+  readonly email_verified?: boolean;
+  readonly picture?: string;
+  readonly updated_at?: string;
+  readonly [key: string]: unknown;
+}
+
+export type TwitchOidcOptions<User extends AuthUser> = BaseOidcPresetOptions<User, TwitchIdTokenClaims>;
+
+export function twitchOidcConfig<User extends AuthUser>(
+  options: TwitchOidcOptions<User>,
+): OidcConfig<User, TwitchIdTokenClaims> {
+  return {
+    ...options,
+    issuer: "https://id.twitch.tv/oauth2",
+    scope: options.scope ?? "openid user:read:email",
+  };
+}
+
+export function createTwitchOidc<User extends AuthUser>(
+  options: TwitchOidcOptions<User>,
+): OidcHandler {
+  return createOidc(twitchOidcConfig(options));
+}
+
+// ==========================================
+// Slack OIDC Preset
+// ==========================================
+
+export interface SlackIdTokenClaims {
+  readonly sub: string;
+  readonly iss: string;
+  readonly email?: string;
+  readonly email_verified?: boolean;
+  readonly name?: string;
+  readonly picture?: string;
+  readonly given_name?: string;
+  readonly family_name?: string;
+  readonly locale?: string;
+  readonly "https://slack.com/team_id"?: string;
+  readonly "https://slack.com/user_id"?: string;
+  readonly [key: string]: unknown;
+}
+
+export type SlackOidcOptions<User extends AuthUser> = BaseOidcPresetOptions<User, SlackIdTokenClaims>;
+
+export function slackOidcConfig<User extends AuthUser>(
+  options: SlackOidcOptions<User>,
+): OidcConfig<User, SlackIdTokenClaims> {
+  return {
+    ...options,
+    issuer: "https://slack.com",
+    scope: options.scope ?? "openid profile email",
+  };
+}
+
+export function createSlackOidc<User extends AuthUser>(
+  options: SlackOidcOptions<User>,
+): OidcHandler {
+  return createOidc(slackOidcConfig(options));
 }

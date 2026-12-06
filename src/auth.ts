@@ -1,12 +1,13 @@
-import { clearedSessionCookie, readSessionToken, sessionCookie } from "./cookies.js";
+import { clearedSessionCookie, extractSessionToken, readBearerToken, sessionCookie } from "./cookies.js";
 import { createSessionToken, hashSessionToken } from "./crypto.js";
 import { objectFields, parseActionTokenRequest, parseEmailRequest, parseLoginCredentials, parseOtpCode, parsePasswordReset, parseRegistrationCredentials, parseTotpVerifyRequest, readJson, RequestError } from "./request.js";
-import { createOtpauthUri, createRecoveryCodes, createTotpSecret, normalizeRecoveryCode, verifyTotp } from "./totp.js";
+import { constantTimeEqual, createOtpauthUri, createRecoveryCodes, createTotpSecret, normalizeRecoveryCode, verifyTotp } from "./totp.js";
 import type {
   AccessPolicy,
   AuthActionTokenPurpose,
   AuthActionTokenStore,
   AuthApi,
+  AuthEvent,
   AuthIdentifier,
   TotpRecord,
   AuthenticatedSession,
@@ -36,12 +37,40 @@ const defaultRecoveryCodeCount = 10;
 
 const defaultPasswordPolicy = { minLength: 15, maxLength: 4096 };
 const hardMaxPasswordLength = 4096;
+
+function normalizeAllowedHosts(hosts: readonly string[] | undefined): ReadonlySet<string> | undefined {
+  if (hosts === undefined) return undefined;
+  if (!Array.isArray(hosts) || hosts.length === 0) {
+    throw new TypeError("allowedHosts must contain at least one hostname or authority");
+  }
+
+  return new Set(hosts.map((host) => {
+    if (typeof host !== "string" || host.length === 0 || /[\\/?#@,\s]/.test(host)) {
+      throw new TypeError("allowedHosts entries must be hostnames or authorities without a scheme or path");
+    }
+    try {
+      const parsed = new URL(`https://${host}`);
+      if (parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash) {
+        throw new TypeError();
+      }
+      return parsed.host.toLowerCase();
+    } catch {
+      throw new TypeError("allowedHosts entries must be valid hostnames or authorities");
+    }
+  }));
+}
+
 export function createAuth<User extends AuthUser>(options: AuthOptions<User>): AuthApi {
   const basePath = options.basePath ?? defaultBasePath;
   const cookieName = options.cookieName ?? defaultCookieName;
   const sessionTtlSeconds = options.sessionTtlSeconds ?? defaultSessionTtl;
   const maxRequestBytes = options.maxRequestBytes ?? defaultMaxRequestBytes;
   const requireOrigin = options.requireOrigin ?? true;
+  const allowBearer = options.allowBearer ?? true;
+  const exposeSessionToken = options.exposeSessionToken ?? false;
+  const allowedHosts = normalizeAllowedHosts(options.allowedHosts);
+  if (typeof allowBearer !== "boolean") throw new TypeError("allowBearer must be a boolean");
+  if (typeof exposeSessionToken !== "boolean") throw new TypeError("exposeSessionToken must be a boolean");
   const registrationMode = options.identity?.registration ?? "email";
   const loginMode = options.identity?.login ?? "email";
   const passwordPolicy = { ...defaultPasswordPolicy, ...options.passwordPolicy };
@@ -171,6 +200,14 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
     }
   }
 
+  async function recordAuthEvent(event: AuthEvent): Promise<void> {
+    try {
+      await options.onAuthEvent?.(event);
+    } catch (error) {
+      await report(`authEvent.${event.type}`, error);
+    }
+  }
+
   function response(body: unknown, status: number, headers?: HeadersInit): Response {
     const responseHeaders = new Headers(headers);
     responseHeaders.set("Cache-Control", "no-store");
@@ -186,13 +223,13 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
   }
 
   function hostIsAllowed(request: Request): boolean {
-    if (!options.allowedHosts) return true;
+    if (!allowedHosts) return true;
     const host = request.headers.get("host");
     if (!host || host.includes(",")) return false;
     try {
       const parsed = new URL(`https://${host}`);
       return parsed.pathname === "/" && !parsed.username && !parsed.password &&
-        options.allowedHosts.some((allowed) => allowed.toLowerCase() === parsed.host.toLowerCase());
+        allowedHosts.has(parsed.host.toLowerCase());
     } catch {
       return false;
     }
@@ -223,6 +260,13 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
     }
   }
 
+  function originRequiredForRequest(request: Request): boolean {
+    if (allowBearer && readBearerToken(request.headers.get("authorization")) !== null) {
+      return request.headers.has("origin");
+    }
+    return true;
+  }
+
   function assertUserIdentity(user: User): void {
     const validEmail = user.email === undefined ||
       (typeof user.email === "string" && user.email.length <= 254 && user.email.includes("@") &&
@@ -244,24 +288,22 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
   function publicUser(user: User): AuthenticatedUser {
     return {
       id: user.id,
-      ...(["email", "both"].includes(registrationMode) && user.email !== undefined ? { email: user.email } : {}),
-      ...(["username", "both"].includes(registrationMode) && user.username !== undefined ? { username: user.username } : {}),
-      ...(registrationMode === "either" && user.email !== undefined ? { email: user.email } : {}),
-      ...(registrationMode === "either" && user.username !== undefined ? { username: user.username } : {}),
+      ...(["email", "both", "either"].includes(registrationMode) && user.email !== undefined ? { email: user.email } : {}),
+      ...(["username", "both", "either"].includes(registrationMode) && user.username !== undefined ? { username: user.username } : {}),
     };
   }
 
   async function getSessionDetails(request: Request): Promise<AuthenticatedSession | null> {
     try {
-      const token = readSessionToken(request.headers.get("cookie"), cookieName);
+      const { token } = extractSessionToken(request, cookieName, allowBearer);
       if (!token) return null;
       const tokenHash = await hashSessionToken(token);
       let stored = await options.sessions.findByTokenHash(tokenHash);
       const now = Date.now();
-      if (!stored || stored.tokenHash !== tokenHash ||
+      if (!stored || !constantTimeEqual(stored.tokenHash, tokenHash) ||
           !Number.isFinite(stored.createdAtMs) || stored.createdAtMs > now ||
           !Number.isFinite(stored.expiresAtMs) || stored.expiresAtMs <= now) {
-        if (stored?.tokenHash === tokenHash) await options.sessions.deleteByTokenHash(tokenHash);
+        if (stored && constantTimeEqual(stored.tokenHash, tokenHash)) await options.sessions.deleteByTokenHash(tokenHash);
         return null;
       }
       if (sessionIdleMs !== undefined) {
@@ -299,11 +341,11 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
     return (await getSessionDetails(request))?.user ?? null;
   }
 
-  async function resolveRotatedSession(request: Request): Promise<{ user: AuthenticatedUser; setCookie?: string } | null> {
+  async function resolveRotatedSession(request: Request): Promise<{ user: AuthenticatedUser; setCookie?: string; sessionToken?: string } | null> {
     const details = await getSessionDetails(request);
     if (!details) return null;
     if (sessionRotationMs === undefined) return { user: details.user };
-    const token = readSessionToken(request.headers.get("cookie"), cookieName);
+    const { token, transport } = extractSessionToken(request, cookieName, allowBearer);
     if (!token) return { user: details.user };
     const tokenHash = await hashSessionToken(token);
     const current = await options.sessions.findByTokenHash(tokenHash);
@@ -321,6 +363,12 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
     };
     await options.sessions.create(replacement);
     await options.sessions.deleteByTokenHash(tokenHash);
+    if (transport === "bearer") {
+      return {
+        user: details.user,
+        sessionToken: replacementToken,
+      };
+    }
     return {
       user: details.user,
       setCookie: sessionCookie(replacementToken, cookieName,
@@ -370,7 +418,7 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
     if (options.emailPolicy && (!email || !(await isAllowed(options.emailPolicy, email, request)))) return false;
     if (!options.ipPolicy) return true;
     const ip = await clientIp(request);
-    return ip !== null && isAllowed(options.ipPolicy, ip, request);
+    return ip !== null && await isAllowed(options.ipPolicy, ip, request);
   }
 
   async function register(request: Request): Promise<Response> {
@@ -381,12 +429,26 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
       ? { type: "email", value: credentials.email }
       : { type: "username", value: credentials.username! };
     const limited = await rateLimit("register", identifier, request);
-    if (limited) return limited;
-    if (!(await passPolicies(credentials.email, request))) return response({ status: "accepted" }, 202);
+    if (limited) {
+      await recordAuthEvent({ type: "registration", outcome: "blocked", identifierType: identifier.type, atMs: Date.now() });
+      return limited;
+    }
+    if (!(await passPolicies(credentials.email, request))) {
+      await recordAuthEvent({ type: "registration", outcome: "policy_blocked", identifierType: identifier.type, atMs: Date.now() });
+      return response({ status: "accepted" }, 202);
+    }
     const created = await options.users.create(credentials);
     if (created.created) {
       if (!created.user) throw new TypeError("UserStore must return the created user");
       assertUserIdentity(created.user);
+    }
+    await recordAuthEvent({
+      type: "registration",
+      outcome: created.created ? "created" : "duplicate",
+      identifierType: identifier.type,
+      atMs: Date.now(),
+    });
+    if (created.created) {
       if (options.emailVerification) {
         await issueActionToken(
           "email-verification",
@@ -484,7 +546,7 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
     return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
   }
 
-  async function createSessionForUser(user: User): Promise<Response> {
+  async function createSessionForUser(user: User, request?: Request): Promise<Response> {
     assertUserIdentity(user);
     const token = createSessionToken();
     const tokenHash = await hashSessionToken(token);
@@ -497,7 +559,12 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
       expiresAtMs: now + Math.min(sessionTtlSeconds, options.sessionIdleSeconds ?? sessionTtlSeconds) * 1000,
     };
     await options.sessions.create(session);
-    return response({ user: publicUser(user) }, 200, {
+    const wantsBearer = exposeSessionToken ||
+      request?.headers.get("x-auth-mode")?.toLowerCase() === "bearer";
+    const body = wantsBearer
+      ? { user: publicUser(user), sessionToken: token }
+      : { user: publicUser(user) };
+    return response(body, 200, {
       "Set-Cookie": sessionCookie(token, cookieName, sessionTtlSeconds, now),
     });
   }
@@ -512,7 +579,7 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
           !(await passPolicies(user.email, request))) {
         return response({ error: "unauthenticated" }, 401);
       }
-      return await createSessionForUser(user);
+      return await createSessionForUser(user, request);
     } catch (error) {
       if (!(error instanceof RequestError)) await report("createSessionResponse", error);
       throw error;
@@ -522,7 +589,10 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
   async function login(request: Request): Promise<Response> {
     const { identifier, password } = parseLoginCredentials(await readJson(request, maxRequestBytes), loginMode);
     const limited = await rateLimit("login", identifier, request);
-    if (limited) return limited;
+    if (limited) {
+      await recordAuthEvent({ type: "login", outcome: "rejected", identifierType: identifier.type, atMs: Date.now() });
+      return limited;
+    }
 
     const user = await options.users.findByIdentifier(identifier);
     const verified = await options.credentials.verify({ identifier, password, user });
@@ -530,6 +600,7 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
     const policyAllowed = await passPolicies(identifier.type === "email" ? identifier.value : user?.email, request);
     if (!user || !verified || !policyAllowed ||
         (options.emailVerification && !options.emailVerification.isVerified(user))) {
+      await recordAuthEvent({ type: "login", outcome: "rejected", identifierType: identifier.type, atMs: Date.now() });
       return response({ error: "invalid_credentials" }, 401);
     }
     if (totpOptions) {
@@ -542,13 +613,21 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
           tokenHash: await hashSessionToken(challengeToken),
           expiresAtMs: Date.now() + defaultChallengeTtlSeconds * 1000,
         });
+        await recordAuthEvent({ type: "login", outcome: "mfa_required", identifierType: identifier.type, atMs: Date.now() });
         return response({ totpRequired: true, challengeToken }, 200);
       }
     }
-    return createSessionForUser(user);
+    const result = await createSessionForUser(user, request);
+    await recordAuthEvent({
+      type: "login",
+      outcome: result.status === 200 ? "succeeded" : "rejected",
+      identifierType: identifier.type,
+      atMs: Date.now(),
+    });
+    return result;
   }
 
-  async function userIdentifier(user: User): Promise<AuthIdentifier> {
+  function userIdentifier(user: User): AuthIdentifier {
     return user.email !== undefined ? { type: "email", value: user.email } : { type: "username", value: user.username! };
   }
 
@@ -642,7 +721,7 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
     if (!consumed) return response({ error: "invalid_token" }, 400);
     const user = await options.users.findById(consumed.userId);
     if (!user) return response({ error: "invalid_token" }, 400);
-    const limited = await rateLimit("totp", await userIdentifier(user), request);
+    const limited = await rateLimit("totp", userIdentifier(user), request);
     if (limited) return limited;
     const record = await totpOptions.store.get(user.id);
     if (!record?.confirmed) return response({ error: "invalid_credentials" }, 401);
@@ -664,7 +743,7 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
     if (options.emailVerification && !options.emailVerification.isVerified(user)) {
       return response({ error: "invalid_credentials" }, 401);
     }
-    return createSessionForUser(user);
+    return createSessionForUser(user, request);
   }
 
   async function magicLinkRequest(request: Request): Promise<Response> {
@@ -693,30 +772,33 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
     const flow = options.magicLink;
     if (!flow) return response({ error: "not_found" }, 404);
     const token = parseActionTokenRequest(await readJson(request, maxRequestBytes));
-    const consumed = await flow.tokens.consume({
-      purpose: "magic-link",
-      tokenHash: await hashSessionToken(token),
-      nowMs: Date.now(),
-    });
+    const tokenHash = await hashSessionToken(token);
+    // Rate-limit by IP before consuming the one-use token so a throttled
+    // request does not silently burn the link.
+    const limitedEarly = await rateLimit("magic-link", { type: "email", value: "" }, request);
+    if (limitedEarly) return limitedEarly;
+    const consumed = await flow.tokens.consume({ purpose: "magic-link", tokenHash, nowMs: Date.now() });
     if (!consumed) return response({ error: "invalid_token" }, 400);
     const user = await options.users.findById(consumed.userId);
     if (!user) return response({ error: "invalid_token" }, 400);
-    const limited = await rateLimit("magic-link", await userIdentifier(user), request);
-    if (limited) return limited;
     if ((options.emailVerification && !options.emailVerification.isVerified(user)) ||
         !(await passPolicies(user.email, request))) {
       return response({ error: "invalid_token" }, 400);
     }
     if (options.emailVerification) await options.emailVerification.markVerified(user.id);
-    return createSessionForUser(user);
+    return createSessionForUser(user, request);
   }
 
   async function logout(request: Request): Promise<Response> {
-    const token = readSessionToken(request.headers.get("cookie"), cookieName);
+    const { token, transport } = extractSessionToken(request, cookieName, allowBearer);
     if (token) await options.sessions.deleteByTokenHash(await hashSessionToken(token));
+    const headers: Record<string, string> = { "Cache-Control": "no-store" };
+    if (transport !== "bearer") {
+      headers["Set-Cookie"] = clearedSessionCookie(cookieName);
+    }
     return new Response(null, {
       status: 204,
-      headers: { "Cache-Control": "no-store", "Set-Cookie": clearedSessionCookie(cookieName) },
+      headers,
     });
   }
 
@@ -747,6 +829,11 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
       try {
         const resolved = await resolveRotatedSession(request);
         if (!resolved) return response({ error: "unauthenticated" }, 401);
+        if (resolved.sessionToken) {
+          return response({ user: resolved.user, sessionToken: resolved.sessionToken }, 200, {
+            "Authentication-Info": `next-token="${resolved.sessionToken}"`,
+          });
+        }
         return resolved.setCookie
           ? response({ user: resolved.user }, 200, { "Set-Cookie": resolved.setCookie })
           : response({ user: resolved.user }, 200);
@@ -760,7 +847,7 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
         (route !== "/sessions" && method !== "DELETE")) {
         return response({ error: "method_not_allowed" }, 405, { Allow: route === "/sessions" ? "GET, DELETE" : "DELETE" });
       }
-      if ((method !== "GET" || request.headers.has("origin")) && !originIsAllowed(request)) {
+      if ((method !== "GET" || request.headers.has("origin")) && originRequiredForRequest(request) && !originIsAllowed(request)) {
         return response({ error: "invalid_origin" }, 403);
       }
 
@@ -779,9 +866,14 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
         }
         if (route === "/sessions") {
           await options.sessions.deleteByUserId(user.id);
+          const { transport } = extractSessionToken(request, cookieName, allowBearer);
+          const headers: Record<string, string> = { "Cache-Control": "no-store" };
+          if (transport !== "bearer") {
+            headers["Set-Cookie"] = clearedSessionCookie(cookieName);
+          }
           return new Response(null, {
             status: 204,
-            headers: { "Set-Cookie": clearedSessionCookie(cookieName) },
+            headers,
           });
         }
         await options.sessions.deleteByIdForUser(route.slice("/sessions/".length), user.id);
@@ -803,7 +895,7 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
       (totpRoute && !!options.totp);
     if (!enabled) return response({ error: "not_found" }, 404);
     if (method !== "POST") return response({ error: "method_not_allowed" }, 405, { Allow: "POST" });
-    if (!originIsAllowed(request)) return response({ error: "invalid_origin" }, 403);
+    if (originRequiredForRequest(request) && !originIsAllowed(request)) return response({ error: "invalid_origin" }, 403);
     try {
       if (route === "/register") return await register(request);
       if (route === "/login") return await login(request);
@@ -825,4 +917,15 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
   }
 
   return { handle, cleanupExpired, getSession, getSessionDetails, createSessionResponse };
+}
+
+/**
+ * Checks if an authenticated session was created within a recent freshness window.
+ * Useful for step-up authentication checks before sensitive user actions.
+ */
+export function isSessionFresh(session: AuthenticatedSession, maxAgeSeconds: number, nowMs = Date.now()): boolean {
+  if (!session || !Number.isFinite(session.createdAtMs) || !Number.isInteger(maxAgeSeconds) || maxAgeSeconds <= 0) {
+    return false;
+  }
+  return (nowMs - session.createdAtMs) <= maxAgeSeconds * 1000 && session.expiresAtMs > nowMs;
 }

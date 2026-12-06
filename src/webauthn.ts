@@ -116,6 +116,8 @@ function hasSameOrigin(request: Request, expectedOrigin: string): boolean {
 }
 
 async function readJson(request: Request): Promise<Record<string, unknown> | null> {
+  const contentType = request.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+  if (contentType !== "application/json") return null;
   const contentLength = Number(request.headers.get("content-length"));
   if (Number.isFinite(contentLength) && contentLength > maxBodyBytes) return null;
   const reader = request.body?.getReader();
@@ -173,7 +175,6 @@ export function createWebAuthn(options: WebAuthnOptions): {
     const parsed = new URL(options.expectedOrigin);
     const isSecureScheme = parsed.protocol === "https:";
     const isLocalHttp = parsed.protocol === "http:" && isLoopback(parsed.hostname);
-    if (parsed.origin !== options.expectedOrigin || (!isSecureScheme && !isLocalHttp)) throw new TypeError();
     const hostname = parsed.hostname.toLowerCase();
     const rpID = options.rpID.toLowerCase();
     if (

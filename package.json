@@ -1,6 +1,6 @@
 {
   "name": "@shtora/auth",
-  "description": "Framework-neutral auth handlers and session management for Next.js, with optional OIDC and WebAuthn adapters.",
+  "description": "Framework-neutral auth handlers and session management for Next.js, with optional OIDC, OAuth2, Steam, and WebAuthn adapters.",
   "keywords": [
     "authentication",
     "auth",
@@ -12,13 +12,18 @@
     "edge-runtime",
     "oidc",
     "openid-connect",
+    "oauth2",
+    "steam",
     "webauthn",
     "passkeys",
     "email-verification",
     "password-reset"
   ],
   "version": "0.1.2",
+  "license": "MIT",
   "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -27,6 +32,14 @@
     "./oidc": {
       "types": "./dist/oidc.d.ts",
       "import": "./dist/oidc.js"
+    },
+    "./oauth2": {
+      "types": "./dist/oauth2.d.ts",
+      "import": "./dist/oauth2.js"
+    },
+    "./steam": {
+      "types": "./dist/steam.d.ts",
+      "import": "./dist/steam.js"
     },
     "./webauthn": {
       "types": "./dist/webauthn.d.ts",

@@ -16,7 +16,7 @@ export function base32Encode(bytes: Uint8Array): string {
   return output;
 }
 
-export function base32Decode(encoded: string): Uint8Array {
+export function base32Decode(encoded: string): Uint8Array<ArrayBuffer> {
   const clean = encoded.toUpperCase().replace(/[= -]/g, "");
   if (!/^[A-Z2-7]+$/.test(clean)) throw new TypeError("secret is not valid Base32");
   const bytes: number[] = [];
@@ -48,20 +48,18 @@ export function constantTimeEqual(left: string, right: string): boolean {
   return difference === 0;
 }
 
-const encoder = new TextEncoder();
-
-async function hotp(secret: Uint8Array, counter: number, digits: number): Promise<string> {
+async function hotp(secret: Uint8Array<ArrayBuffer>, counter: number, digits: number): Promise<string> {
   const counterBytes = new Uint8Array(8);
   const view = new DataView(counterBytes.buffer);
   view.setUint32(4, counter);
   const key = await globalThis.crypto.subtle.importKey(
     "raw",
-    secret as unknown as ArrayBuffer,
+    secret,
     { name: "HMAC", hash: "SHA-1" },
     false,
     ["sign"],
   );
-  const digest = new Uint8Array(await globalThis.crypto.subtle.sign("HMAC", key, counterBytes as unknown as ArrayBuffer));
+  const digest = new Uint8Array(await globalThis.crypto.subtle.sign("HMAC", key, counterBytes));
   const offset = digest[digest.length - 1]! & 0x0f;
   const binary =
     ((digest[offset]! & 0x7f) << 24) |
@@ -126,8 +124,4 @@ export function createRecoveryCodes(count: number): string[] {
 /** Normalizes user-typed recovery codes before hashing or comparison. */
 export function normalizeRecoveryCode(value: string): string {
   return value.toUpperCase().replace(/[ -]/g, "");
-}
-
-export function totpCodeHashInput(code: string): Uint8Array {
-  return encoder.encode(code);
 }

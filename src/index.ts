@@ -1,7 +1,14 @@
-export { createAuth } from "./auth.js";
+export { createAuth, isSessionFresh } from "./auth.js";
+export {
+  extractSessionToken,
+  readBearerToken,
+  readSessionToken,
+  type RequestTokenResult,
+} from "./cookies.js";
 export {
   base32Decode,
   base32Encode,
+  constantTimeEqual,
   createOtpauthUri,
   createRecoveryCodes,
   createTotpSecret,
@@ -10,6 +17,7 @@ export {
 } from "./totp.js";
 export type {
   AccessPolicy,
+  AuthEvent,
   AuthActionTokenDelivery,
   AuthActionTokenPurpose,
   AuthActionTokenStore,

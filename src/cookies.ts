@@ -1,5 +1,35 @@
 const tokenPattern = /^[a-f0-9]{64}$/;
 
+export function readBearerToken(authHeader: string | null): string | null {
+  if (!authHeader || authHeader.length > 1024) return null;
+  const separator = authHeader.indexOf(" ");
+  if (separator === -1) return null;
+  const scheme = authHeader.slice(0, separator).trim();
+  if (scheme.toLowerCase() !== "bearer") return null;
+  const token = authHeader.slice(separator + 1).trim();
+  if (!tokenPattern.test(token)) return null;
+  return token;
+}
+
+export interface RequestTokenResult {
+  readonly token: string | null;
+  readonly transport: "cookie" | "bearer" | null;
+}
+
+export function extractSessionToken(
+  request: Request,
+  cookieName: string,
+  allowBearer = true,
+): RequestTokenResult {
+  if (allowBearer) {
+    const bearer = readBearerToken(request.headers.get("authorization"));
+    if (bearer) return { token: bearer, transport: "bearer" };
+  }
+  const cookie = readSessionToken(request.headers.get("cookie"), cookieName);
+  if (cookie) return { token: cookie, transport: "cookie" };
+  return { token: null, transport: null };
+}
+
 export function readSessionToken(cookieHeader: string | null, cookieName: string): string | null {
   if (!cookieHeader || cookieHeader.length > 16_384) return null;
 

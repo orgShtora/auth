@@ -1,5 +1,6 @@
 const base32Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
+/** Encodes bytes as RFC 4648 Base32 without padding. */
 export function base32Encode(bytes: Uint8Array): string {
   let output = "";
   let bits = 0;
@@ -16,6 +17,7 @@ export function base32Encode(bytes: Uint8Array): string {
   return output;
 }
 
+/** Decodes Base32 while ignoring padding, spaces, and hyphens; invalid alphabet characters throw. */
 export function base32Decode(encoded: string): Uint8Array<ArrayBuffer> {
   const clean = encoded.toUpperCase().replace(/[= -]/g, "");
   if (!/^[A-Z2-7]+$/.test(clean)) throw new TypeError("secret is not valid Base32");
@@ -33,12 +35,14 @@ export function base32Decode(encoded: string): Uint8Array<ArrayBuffer> {
   return new Uint8Array(bytes);
 }
 
+/** Creates a cryptographically random 256-bit TOTP secret encoded as Base32. */
 export function createTotpSecret(): string {
   const bytes = new Uint8Array(32);
   globalThis.crypto.getRandomValues(bytes);
   return base32Encode(bytes);
 }
 
+/** Compares equal-length strings without an early exit on differing characters. */
 export function constantTimeEqual(left: string, right: string): boolean {
   if (left.length !== right.length) return false;
   let difference = 0;
@@ -51,7 +55,7 @@ export function constantTimeEqual(left: string, right: string): boolean {
 async function hotp(secret: Uint8Array<ArrayBuffer>, counter: number, digits: number): Promise<string> {
   const counterBytes = new Uint8Array(8);
   const view = new DataView(counterBytes.buffer);
-  view.setUint32(4, counter);
+  view.setBigUint64(0, BigInt(counter));
   const key = await globalThis.crypto.subtle.importKey(
     "raw",
     secret,
@@ -69,6 +73,7 @@ async function hotp(secret: Uint8Array<ArrayBuffer>, counter: number, digits: nu
   return (binary % 10 ** digits).toString().padStart(digits, "0");
 }
 
+/** Input for RFC 6238 verification; unsupported digits, invalid timing values, or malformed codes return false. */
 export interface TotpVerificationInput {
   secret: string;
   token: string;
@@ -78,20 +83,32 @@ export interface TotpVerificationInput {
   nowMs: number;
 }
 
-/** Verifies an RFC 6238 code within the configured time-step drift. */
-export async function verifyTotp(input: TotpVerificationInput): Promise<boolean> {
-  if (!new RegExp(`^[0-9]{${input.digits}}$`).test(input.token)) return false;
+/** The RFC 6238 time step an accepted code belonged to; callers use it to reject replay inside the skew window. */
+export interface TotpVerification {
+  readonly step: number;
+}
+
+/** Verifies an RFC 6238 code within the configured time-step drift and reports the matched time step, or null. */
+export async function verifyTotp(input: TotpVerificationInput): Promise<TotpVerification | null> {
+  if (
+    (input.digits !== 6 && input.digits !== 8) ||
+    !Number.isSafeInteger(input.periodSeconds) || input.periodSeconds < 1 ||
+    !Number.isSafeInteger(input.skew) || input.skew < 0 || input.skew > 10 ||
+    !Number.isSafeInteger(input.nowMs) || input.nowMs < 0 ||
+    typeof input.token !== "string" || input.token.length !== input.digits || !/^[0-9]+$/.test(input.token)
+  ) return null;
   const secret = base32Decode(input.secret);
   const currentStep = Math.floor(input.nowMs / 1000 / input.periodSeconds);
   for (let drift = -input.skew; drift <= input.skew; drift += 1) {
     const step = currentStep + drift;
     if (step < 0) continue;
     const expected = await hotp(secret, step, input.digits);
-    if (constantTimeEqual(input.token, expected)) return true;
+    if (constantTimeEqual(input.token, expected)) return { step };
   }
-  return false;
+  return null;
 }
 
+/** Formats authenticator settings as an `otpauth://` URI. */
 export function createOtpauthUri(input: {
   issuer: string;
   accountLabel: string;
@@ -110,7 +127,11 @@ export function createOtpauthUri(input: {
   return `otpauth://totp/${label}?${params.toString()}`;
 }
 
+/** Creates 1–100 random one-time recovery codes; persist only their hashes and consume them atomically. */
 export function createRecoveryCodes(count: number): string[] {
+  if (!Number.isSafeInteger(count) || count < 1 || count > 100) {
+    throw new RangeError("count must be an integer between 1 and 100");
+  }
   const codes: string[] = [];
   for (let index = 0; index < count; index += 1) {
     const bytes = new Uint8Array(7);

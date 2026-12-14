@@ -1,0 +1,17 @@
+{
+  "name": "shtora-auth-example",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-11",
+  "compatibility_flags": ["nodejs_compat"],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "shtora-auth-example",
+      "database_id": "00000000-0000-0000-0000-000000000001",
+      "migrations_dir": "../../migrations/d1"
+    }
+  ],
+  // Optional: uncomment to use PostgreSQL via Hyperdrive instead of D1.
+  // "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "<your-hyperdrive-id>", "localConnectionString": "postgres://auth_test:auth_test@localhost:5432/auth_test" }],
+  "triggers": { "crons": ["0 3 * * *"] }
+}

@@ -1,10 +1,12 @@
 # @shtora/auth
 
-[Repository](https://github.com/orgShtora-1/auth) · [Issues](https://github.com/orgShtora-1/auth/issues)
+[Repository](https://github.com/orgShtora/auth) · [Issues](https://github.com/orgShtora/auth/issues)
 
-Framework-neutral authentication handlers and session management for Next.js. The core uses standard `Request`/`Response` APIs and Web Crypto; optional entry points add OIDC and WebAuthn support.
+Framework-neutral authentication and session handlers for Fetch runtimes, including Next.js and Cloudflare Workers. The core uses standard `Request`/`Response` APIs and Web Crypto; optional entry points add OIDC, OAuth2, Steam, WebAuthn, D1, and PostgreSQL support.
 
-Your application owns its user records, credential verification, password hashing, email delivery, and persistent stores. The package does not hash, encrypt, or persist passwords and includes no ORM.
+Your application owns its user records, credential verification, password hashing, email delivery, and user schema. The D1 and PostgreSQL entry points implement the package's persistent stores; they do not create application user tables or hash passwords.
+
+Local workerd tests cover the D1 store adapter and shared store contracts. At the declared minimum optional peer versions, they also exercise OIDC state/PKCE generation and WebAuthn authentication-options generation. This is not end-to-end coverage of an external OIDC issuer or WebAuthn credential registration/authentication; those complete flows remain unverified on Workers.
 
 ## Install
 
@@ -14,20 +16,17 @@ Install the published package from npm:
 bun add @shtora/auth@latest
 ```
 
-To install a beta release:
-
-```sh
-bun add @shtora/auth@beta
-```
-
-The `beta` tag must point to a published beta version. It is not currently available.
-
-Install optional protocol dependencies only when you use those entry points:
+Install optional protocol dependencies only when you use those entry points, and the database client/type packages for the adapters you use:
 
 ```sh
 bun add openid-client              # @shtora/auth/oidc
 bun add @simplewebauthn/server     # @shtora/auth/webauthn
+bun add @cloudflare/workers-types  # D1 adapter types
+bun add pg                         # PostgreSQL client for the Postgres adapter
+bun add -d @types/pg               # TypeScript types for pg
 ```
+
+With npm, use `npm install @shtora/auth@latest` and the same optional packages. Peer ranges from `package.json`: `openid-client >=6 <7`, `@simplewebauthn/server >=14.0.3 <15`, `@cloudflare/workers-types >=5.20261209.1 <6`, `pg >=8.23.1 <9`.
 
 ## Next.js App Router
 
@@ -80,6 +79,92 @@ export const DELETE = (request: Request) => auth.handle(request);
 Use the real hostname in `allowedHosts`. Resolve client IPs only from a trusted hosting-platform or proxy value; do not parse arbitrary `X-Forwarded-For` input. Configure a shared, persistent rate limiter for public authentication endpoints.
 
 
+## Database adapters
+
+The adapters implement the persistence contracts already used by `createAuth` and the optional protocol handlers. They do not create application user tables, hash passwords, or apply migrations automatically.
+
+### Cloudflare D1
+
+`@shtora/auth/d1` uses the D1 binding provided by the Worker environment:
+
+```ts
+import { createAuth } from "@shtora/auth";
+import { createD1Stores } from "@shtora/auth/d1";
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const stores = createD1Stores(env.DB);
+    const auth = createAuth({
+      users,                 // application-owned UserStore
+      credentials,           // application-owned CredentialVerifier
+      sessions: stores.sessions,
+      rateLimiter,
+      resolveClientIp,
+    });
+    return auth.handle(request);
+  },
+};
+```
+
+`createD1Stores()` returns session, action-token, TOTP, OIDC/OAuth2/Steam transaction, WebAuthn challenge, and WebAuthn credential stores. Use only the stores required by configured features. Wire the rest where a feature is enabled: `stores.actionTokens` as `tokens` for email verification, password reset, and magic link, and as `challengeTokens` for TOTP; `stores.totp` as the TOTP `store`; `stores.oidcTransactions`, `stores.oauth2Transactions`, and `stores.steamTransactions` as `transactions` for the OIDC, OAuth2, and Steam handlers; `stores.webauthnChallenges` and `stores.webauthnCredentials` for WebAuthn. `examples/cloudflare-worker/` is a complete Worker using this wiring. The SQL migration is `migrations/d1/0001_auth_store_tables.sql`. Copy it into the consuming Worker project's migrations directory and apply it through Wrangler; do not run DDL from a request handler:
+
+```sh
+wrangler d1 migrations apply <database-name> --local
+wrangler d1 migrations apply <database-name>
+```
+
+The adapters store TOTP secrets and short-lived OIDC/OAuth2 transaction values as supplied. They do not add application-layer encryption. Restrict database access, use the provider's configured at-rest protections, and do not log these values.
+
+D1 `batch()` is transactional, but a conditional `UPDATE` that matches zero rows is still a successful statement. The adapter checks conditional-write results before reporting consume/rotation success. Authorization reads stay on the primary path; no read-replica configuration is required.
+
+For Worker cleanup, call `auth.cleanupExpired()` from a Cron Trigger's `scheduled()` handler and call `cleanupExpired()` on enabled OIDC/OAuth2/Steam/WebAuthn handlers. Cleanup reclaims storage; each authentication flow still rejects expired state itself.
+
+### PostgreSQL and Hyperdrive
+
+`@shtora/auth/postgres` accepts a dedicated PostgreSQL query connection. The Worker example below shows the Hyperdrive/`pg` integration pattern; support for the exact driver version and Worker compatibility settings must be verified against a test database before production use:
+
+```ts
+import { createAuth } from "@shtora/auth";
+import { createPostgresStores } from "@shtora/auth/postgres";
+import { Client } from "pg";
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const client = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+    await client.connect();
+    const stores = createPostgresStores(client);
+    const auth = createAuth({
+      users,                 // application-owned UserStore
+      credentials,           // application-owned CredentialVerifier
+      sessions: stores.sessions,
+      rateLimiter,
+      resolveClientIp,
+    });
+    return auth.handle(request);
+  },
+};
+```
+
+Create the Worker client inside the handler; do not cache it globally. Follow Hyperdrive's connection lifecycle rather than calling `client.end()` per request. Configure the Hyperdrive binding and current Node.js compatibility settings required by Cloudflare for the `pg` version you support. For Node/Bun servers, pass a checked-out client from the application's pool and release it according to the driver's lifecycle.
+
+The PostgreSQL migration is `migrations/postgres/0001_auth_store_tables.sql`. Apply it through the consuming application's PostgreSQL migration tooling. The adapter does not run migrations. The package's `pg` peer is optional; install it only when using this adapter.
+
+After release, treat each `0001` migration as immutable. For schema corrections, write a new forward migration, test it against both a fresh database and a copy of the prior schema/data, and take an appropriate backup before applying it. The consuming application owns PostgreSQL migration history; Wrangler owns the D1 migration history. `auth_totp_records.last_accepted_step` was added before the first release; consumers who applied an earlier copy of `0001` need a forward `ALTER TABLE` adding it as a nullable column rather than a re-run of the original migration.
+
+Both adapters implement the same declared store contracts. D1 has local workerd integration coverage; PostgreSQL behavior and the exact Hyperdrive/client combination must be verified against isolated test databases before production use. Rotation is atomic when enabled. Setting `sessionRotationSeconds` requires the store's `rotate()` method. Expiry is checked on each authentication request; scheduled cleanup only reclaims expired rows.
+
+### Adapter coverage
+
+| Store | D1 | PostgreSQL |
+| --- | --- | --- |
+| `SessionStore` | ✓ | ✓ |
+| `AuthActionTokenStore` | ✓ | ✓ |
+| `TotpStore` | ✓ | ✓ |
+| OIDC/OAuth2/Steam transaction stores | ✓ | ✓ |
+| WebAuthn challenge and credential stores | ✓ | ✓ |
+
+The adapters do not provide `UserStore`, `CredentialVerifier`, or rate limiters. Configure an application-owned shared rate limiter for public endpoints. Cloudflare's Rate Limiting binding is approximate and regional; it is not a strict global account lockout. Do not use KV as the authoritative store for one-time token consumption or immediate revocation.
+
 ## Routes
 
 The default base path is `/api/auth`; set `basePath` to change it.
@@ -96,7 +181,7 @@ The default base path is `/api/auth`; set `basePath` to change it.
 | `POST` | `/api/auth/email-verification/request` | Optional; sends a verification message with an enumeration-resistant response. |
 | `POST` | `/api/auth/email-verification/confirm` | Optional; consumes a one-time token and marks the account verified. |
 | `POST` | `/api/auth/password-reset/request` | Optional; sends a reset message with an enumeration-resistant response. |
-| `POST` | `/api/auth/password-reset/confirm` | Optional; revokes sessions, then delegates the password update to the application. |
+| `POST` | `/api/auth/password-reset/confirm` | Optional; installs the new password, then revokes sessions. |
 | `POST` | `/api/auth/totp/enroll` | Optional; authenticated. Creates an unconfirmed enrollment and returns the otpauth URI, Base32 secret, and recovery codes. |
 | `POST` | `/api/auth/totp/confirm` | Optional; authenticated. Activates the enrollment with a valid current code. |
 | `POST` | `/api/auth/totp/verify` | Optional. Consumes a one-time login challenge and a valid code or recovery code, then sets a session. |
@@ -104,7 +189,8 @@ The default base path is `/api/auth`; set `basePath` to change it.
 | `POST` | `/api/auth/magic-link/request` | Optional; sends a magic link with an enumeration-resistant response. |
 | `POST` | `/api/auth/magic-link/confirm` | Optional; consumes a one-time magic link token and sets a session. |
 
-State-changing POST and DELETE requests require a same-origin `Origin` header by default. Read-only session GET requests allow a missing `Origin`. Keep this check enabled for browser cookie authentication unless equivalent CSRF protection is in place.
+POST and DELETE requests require a same-origin `Origin` header by default. Requests with a well-formed Bearer token may omit `Origin`; a supplied `Origin` must still match. `GET /api/auth/session` allows a missing `Origin`, but can refresh idle expiry or rotate the session token when those options are enabled. Keep this check enabled for browser cookie authentication unless equivalent CSRF protection is in place.
+
 ## Registration and login identifiers
 
 Email-only behavior is the default. `identity.registration` accepts `"email"`, `"username"`, `"both"`, or `"either"`; `"either"` requires exactly one identifier. `identity.login` accepts `"email"`, `"username"`, or `"either"`, also requiring exactly one login identifier. Compatible pairs are email/email, username/username, either/either, and both with any login mode; other pairs fail during `createAuth`.
@@ -144,11 +230,13 @@ Email verification requires registration mode `"email"` or `"both"` and rejects 
 
 ## Two-factor authentication (TOTP)
 
-TOTP is opt-in. Configure the `totp` option with a `TotpStore`, the action-token store to reuse as `challengeTokens`, and an `issuer` label for authenticator apps. Defaults are six digits, a 30-second period, a skew of 1, and 10 recovery codes; `digits` accepts 6 or 8, `periodSeconds` is a positive integer, `skew` is 0–10, and `recoveryCodeCount` is 1–100.
+TOTP is opt-in. Configure the `totp` option with a `TotpStore`, the action-token store to reuse as `challengeTokens`, and an `issuer` label for authenticator apps. Defaults are six digits, a 30-second period, a skew of 1, and 10 recovery codes; `digits` accepts 6 or 8, `periodSeconds` is a positive safe integer, `skew` is 0–10, and `recoveryCodeCount` is 1–100.
 
-Enrollment is session-scoped: `POST /api/auth/totp/enroll` returns `200` with `otpauthUri`, the Base32 `secret`, and single-use `recoveryCodes`, and stores an unconfirmed `TotpRecord` keyed by user ID. `POST /api/auth/totp/confirm` activates the record with a valid current code (`204`). Once confirmed, `POST /api/auth/login` with valid credentials returns `200 { totpRequired: true, challengeToken }` instead of a session cookie; the challenge is one-use and expires after five minutes. `POST /api/auth/totp/verify` accepts `{ challengeToken, code }`, where `code` is the current code or an unused recovery code, and then sets a session. `POST /api/auth/totp/disable` removes the record with a valid current code or recovery code. Recovery codes are returned once, in plaintext, at enrollment; the store persists only SHA-256 hashes, and `consumeRecoveryCode` must be atomic so each code works once.
+Enrollment is session-scoped: `POST /api/auth/totp/enroll` returns `200` with `otpauthUri`, the Base32 `secret`, and single-use `recoveryCodes`, and stores an unconfirmed `TotpRecord` keyed by user ID. `POST /api/auth/totp/confirm` activates the record with a valid current code (`204`). Once confirmed, `POST /api/auth/login` with valid credentials returns `200 { totpRequired: true, challengeToken }` instead of a session cookie; the challenge is one-use and expires after five minutes. `POST /api/auth/totp/verify` accepts `{ challengeToken, code }`, where `code` is the current code or an unused recovery code, and then sets a session. Numeric codes may include spaces or hyphens; the handler normalizes them before verification. `POST /api/auth/totp/disable` removes the record with a valid current code or recovery code. Recovery codes are returned once, in plaintext, at enrollment; the store persists only SHA-256 hashes, and `consumeRecoveryCode` must be atomic so each code works once.
 
-The core entry point exports the TOTP primitives - `verifyTotp`, `createTotpSecret`, `createRecoveryCodes`, `createOtpauthUri`, `base32Encode`, `base32Decode`, and `normalizeRecoveryCode` - for building authenticator integrations.
+Each accepted code claims its RFC 6238 time step through `TotpStore.consumeAcceptedStep`, which must apply atomically and reject a step that is not newer than the stored `lastAcceptedStep`. That makes a numeric code usable once even across two challenges while it stays inside the skew window; `createAuth` rejects a `TotpStore` without the method. Confirming or disabling an enrollment is not a sign-in and does not claim a step. Re-enrolling over an unconfirmed record replaces the pending secret and its recovery codes. Set `totp.requireFreshSessionSeconds` to also require enroll, confirm, and disable to use a session created within that many seconds; it is disabled by default.
+
+The core entry point exports the TOTP primitives - `verifyTotp`, `createTotpSecret`, `createRecoveryCodes`, `createOtpauthUri`, `base32Encode`, `base32Decode`, and `normalizeRecoveryCode` - for building authenticator integrations. `verifyTotp` returns `{ step } | null`, where `step` is the matched RFC 6238 time step, so callers can persist which step a code consumed.
 
 ## Magic link login
 
@@ -161,13 +249,15 @@ Magic link login is opt-in. Configure the `magicLink` option with an `AuthAction
 
 These flows are opt-in. Configure the matching options with an `AuthActionTokenStore` and a delivery callback. The store persists only a SHA-256 token hash, atomically replaces an earlier token for the same user and purpose, consumes the current unexpired token once, and implements bounded expiration cleanup. The callback receives the raw bearer token: enqueue it promptly and never log it. Submit tokens to the POST confirmation routes rather than consuming them in GET requests, which link scanners may follow.
 
-Email verification also requires `isVerified` and `markVerified`. When enabled, unverified users cannot log in or use existing sessions. The configured package `passwordPolicy` applies to registration and password-reset confirmation. Reset sessions are revoked before `setPassword` delegates hashing and persistence to the application; if persistence fails, the user remains signed out but the old password may still work. The application owns hashing, persistence, and any policy checks for password flows outside these package handlers.
+Email verification also requires `isVerified` and `markVerified`. When enabled, unverified users cannot log in or use existing sessions. The configured package `passwordPolicy` applies to registration and password-reset confirmation. Reset confirmation installs the new password through `setPassword` before revoking sessions, so a login already in flight cannot finish issuing a session against the superseded password. If persistence fails, no session is revoked and the old password still works. The application owns hashing, persistence, and any policy checks for password flows outside these package handlers.
+
+When a credential change can happen during a login, implement `CredentialVerifier.credentialGeneration` to return a stable marker of the stored credential, such as its password-hash version. Login captures it before verifying and re-reads it afterwards, rejecting the session when it moved. The value is transient, is never persisted by this package, and needs no schema change.
 
 Known and unknown addresses receive the same request response, though delivery timing can differ. Use asynchronous delivery and configure rate limiting for public auth endpoints.
 
 ## External identity handlers
 
-`auth.createSessionResponse(request, userId)` creates a package session after an external identity handler has verified its protocol response. It reloads the application user and applies configured host, email, IP, and verification policies. The caller remains responsible for protocol state, CSRF protection, and rate limiting.
+`auth.createSessionResponse(request, userId)` creates a package session after a custom external identity handler verifies its protocol response. It reloads the application user and applies configured host, email, IP, and verification policies. Custom handlers remain responsible for protocol state, CSRF protection, and rate limiting; built-in protocol handlers enforce their own checks and require a request rate limiter.
 
 ### Stable identity keys and account linking
 
@@ -179,7 +269,7 @@ The protocol handler proves control of an external identity; the application dec
 | OAuth 2.0 | Configured provider name plus its stable account ID | Treat as profile/contact data unless the provider explicitly supplies a verified-email signal. |
 | Steam OpenID 2.0 | Steam ID | Use the Steam ID as the identity key; profile names and avatars are display data. |
 
-Look up the stable identity key first, then create or link the local account in one atomic operation. Do not merge accounts solely because their email strings match, even when an email is verified; require proof of control of the existing local account and an explicit linking action. For an already signed-in user, require recent authentication (`getSessionDetails()` with `isSessionFresh()`) before linking or unlinking. Do not allow unlinking the last usable sign-in method. The package creates sessions for resolved local user IDs; it does not create, merge, or link account records.
+Look up the stable identity key first, then create or link the local account in one atomic operation. Do not merge accounts solely because their email strings match, even when an email is verified; require proof of control of the existing local account and an explicit linking action. For an already signed-in user, compare `getSessionDetails().createdAtMs` with an application-defined freshness window before linking or unlinking. This measures local session age; it does not by itself prove a fresh password/MFA challenge or a new IdP authentication, because an SSO callback can reuse an existing provider session. Use an explicit step-up flow or verified provider authentication-time claims when the action requires that assurance. Do not allow unlinking the last usable sign-in method. The package creates sessions for resolved local user IDs; it does not create, merge, or link account records.
 
 ## Security and storage contracts
 
@@ -189,22 +279,22 @@ Look up the stable identity key first, then create or link the local account in 
 - Session cookies contain a random 256-bit token. `SessionStore` persists only its SHA-256 hash. Use storage with reliable revocation consistency; `deleteByIdForUser` must match both session and user IDs.
 - The default session lifetime is seven days (maximum one year). Request bodies are limited to 8 KiB by default; oversized cookie headers are treated as unauthenticated.
 - The application must hash passwords before storing them. `CredentialVerifier.verify` should do equivalent work for missing users to reduce account-enumeration timing differences. Never return password material through `AuthUser`.
-- Core rate limiting is optional in the API but required for public deployments. Configure a shared, persistent limiter for registration, login, verification, and reset routes. OIDC and WebAuthn require a trusted client-IP resolver and request rate limiter; they fail closed when the IP is unavailable.
+- Core rate limiting is optional in the API but required for public deployments. Configure a shared, persistent limiter for registration, login, verification, and reset routes. OIDC, OAuth2, Steam, and WebAuthn handlers require a trusted client-IP resolver and a request rate limiter; they fail closed when the IP is unavailable.
 - `resolveClientIp` must use a trusted proxy or platform header. Never trust arbitrary forwarded headers.
 - `allowedHosts` is an optional exact-authority allowlist. If omitted, reject unexpected hosts at the platform or proxy.
 - `onError({ operation, error })` observes unexpected adapter, policy, and delivery errors. HTTP responses remain generic. Avoid logging unreviewed adapter errors; they may contain sensitive values. Direct `getSession()` and `createSessionResponse()` calls reject adapter errors after notifying the observer.
 - `sessionIdleSeconds` extends the session expiry while the user is active, capped at the absolute `sessionTtlSeconds` lifetime; it requires `sessions.refreshExpiry`, which the package calls only with a later expiry.
-- `sessionRotationSeconds` issues a fresh session token once a session is older than that many seconds; the rotated token arrives in the `Set-Cookie` of the next `/session` response and the previous token is revoked.
+- `sessionRotationSeconds` requires `SessionStore.rotate()`. Automatic rotation currently runs only on `GET /api/auth/session`; `getSession()`, `getSessionDetails()`, and other protected routes do not return replacement credentials. Rotation preserves the original `createdAtMs` and absolute lifetime; `tokenIssuedAtMs` tracks the newest token.
 - `passwordBlocklist({ password, request })` runs during registration and password-reset confirmation; returning `true` rejects the password with the generic `400 { "error": "invalid_request" }`.
 - `allowBearer` (defaults to `true`) enables session authentication via the `Authorization: Bearer <token>` header for mobile apps and APIs. Bearer-authenticated requests without browser ambient credentials do not require a same-origin `Origin` header.
-- `exposeSessionToken` (defaults to `false`) returns `{ user, sessionToken }` in the response body of successful login, magic-link and TOTP verification endpoints. Clients can also request the token per-request by sending `X-Auth-Mode: bearer`.
+- `exposeSessionToken` (defaults to `false`) includes `{ user, sessionToken }` in successful JSON responses returned directly by session-creation flows, including password login, magic-link/TOTP verification, WebAuthn authentication, and direct `auth.createSessionResponse()` calls. Built-in OIDC, OAuth2, and Steam callbacks return redirects, so their callback responses do not include the intermediate JSON body. A request can also ask for a bearer token with `X-Auth-Mode: bearer`.
 
 
 ## Optional protocols
 
 ### OIDC
 
-Import `createOidc` or provider presets (`createGoogleOidc`, `createMicrosoftOidc`, `createAppleOidc`, `createGitLabOidc`) from `@shtora/auth/oidc`.
+Import `createOidc` or provider presets (`createGoogleOidc`, `createMicrosoftOidc`, `createAppleOidc`, `createGitLabOidc`, `createTwitchOidc`, `createSlackOidc`) from `@shtora/auth/oidc`.
 
 Required options are `clientId`, an absolute HTTPS `callbackUrl` registered with the provider, a fixed same-origin `successPath`, a persistent `transactions` store, `resolveUser`, `auth`, a trusted `resolveClientIp`, and a `rateLimiter`. When using generic `createOidc`, also provide an HTTPS `issuer`.
 
@@ -244,11 +334,11 @@ Available presets and configurations:
 - **Twitch**: `createTwitchOidc` / `twitchOidcConfig` (issuer `https://id.twitch.tv/oauth2`, scope `openid user:read:email`, claims `TwitchIdTokenClaims`).
 - **Slack**: `createSlackOidc` / `slackOidcConfig` (issuer `https://slack.com`, scope `openid profile email`, claims `SlackIdTokenClaims`).
 
-The returned handler accepts GET `/start` and GET `/callback` paths. Mount it at the callback URL's origin and route both paths to it; register the exact callback URL with the identity provider. It uses state, nonce, PKCE, and one-use transaction consumption. Schedule its `cleanupExpired()` method.
+The returned handler is callable: `export const GET = (request: Request) => googleAuth(request)`. It answers GET `/start` at the origin root (for example `https://app.example.com/start`, not under the callback path) and GET `/callback` at the `callbackUrl` path; route both to it and register the exact callback URL with the identity provider. It uses state, nonce, PKCE, and one-use transaction consumption. Schedule its `cleanupExpired()` method.
 
 ### OAuth 2.0 (GitHub, Discord, Spotify)
 
-Import `createOAuth2` or provider presets (`createGitHubOAuth2`, `createDiscordOAuth2`, `createSpotifyOAuth2`) from `@shtora/auth/oauth2`. This module has **zero runtime dependencies** and uses standard Web Crypto with PKCE (S256), state cookie verification, and atomic transaction stores.
+Import `createOAuth2` or provider presets (`createGitHubOAuth2`, `createDiscordOAuth2`, `createSpotifyOAuth2`) from `@shtora/auth/oauth2`. This module has **zero runtime dependencies** and uses standard Web Crypto with PKCE (S256), state cookie verification, and atomic transaction stores. Configured remote endpoints must use HTTPS. Built-in token and profile requests reject redirects so credentials are not forwarded to another host; a custom `fetchProfile` callback owns its own fetch behavior.
 
 ```ts
 import { createGitHubOAuth2 } from "@shtora/auth/oauth2";
@@ -276,11 +366,11 @@ Available presets and configurations:
 - **Discord**: `createDiscordOAuth2` / `discordOAuth2Config` (scope `identify email`, profile `DiscordProfile`).
 - **Spotify**: `createSpotifyOAuth2` / `spotifyOAuth2Config` (scope `user-read-private user-read-email`, profile `SpotifyProfile`).
 
-Mount the handler at the callback origin responding to GET `/start` and GET `/callback`. Schedule its `cleanupExpired()` method.
+The returned handler is callable: `export const GET = (request: Request) => githubAuth(request)`. It answers GET `/start` at the origin root (for example `https://app.example.com/start`, not under the callback path) and GET `/callback` at the `callbackUrl` path. Schedule its `cleanupExpired()` method.
 
 ### Steam (OpenID 2.0)
 
-Import `createSteamAuth` from `@shtora/auth/steam`. This module has **zero runtime dependencies** and handles Steam Community OpenID 2.0 authentication, cryptographic verification against Steam's `check_authentication` endpoint, and optional player summary retrieval via Steam Web API.
+Import `createSteamAuth` from `@shtora/auth/steam`. This module has **zero runtime dependencies** and handles Steam Community OpenID 2.0 authentication, cryptographic verification against Steam's `check_authentication` endpoint, binding of the signed `return_to` URL to the initiating browser's state, and optional player summary retrieval via Steam Web API. The callback requires `openid.signed` to cover `claimed_id`, `return_to`, and `response_nonce`, and requires `openid.identity` to equal `openid.claimed_id`; an assertion missing either check is rejected before Steam is contacted. The `transactions` store is required: start records the single-use state there, and the callback consumes it before Steam verification, so a captured callback URL cannot be replayed. The signed `response_nonce` timestamp must also be within `stateTtlSeconds` of the callback. This is not a claim of full OpenID 2.0 conformance for fields the flow does not depend on.
 
 ```ts
 import { createSteamAuth } from "@shtora/auth/steam";
@@ -290,6 +380,7 @@ export const steamAuth = createSteamAuth({
   successPath: "/profile",
   apiKey: process.env.STEAM_WEB_API_KEY, // optional Steam Web API key
   auth,
+  transactions, // stores.steamTransactions from createD1Stores() / createPostgresStores()
   rateLimiter,
   resolveClientIp,
   async resolveUser({ steamId, profile }) {
@@ -299,13 +390,13 @@ export const steamAuth = createSteamAuth({
 });
 ```
 
-Mount the handler at the callback origin responding to GET `/start` and GET `/callback`.
+The returned handler is callable: `export const GET = (request: Request) => steamAuth(request)`. It answers GET `/start` at the origin root (for example `https://app.example.com/start`, not under the callback path) and GET `/callback` at the `callbackUrl` path. Schedule its `cleanupExpired()` method.
 
 ### WebAuthn and passkeys
 
 Import `createWebAuthn` and its types from `@shtora/auth/webauthn`. Required options are the exact `expectedOrigin` (HTTPS, or localhost HTTP for development), matching `rpID`, `rpName`, persistent one-use `challenges` and `credentials` stores, `resolveRegistrationUser`, `auth`, a trusted `resolveClientIp`, and a `rateLimiter`. `auth` is the `createAuth` result. Registration requires an authenticated application user with a stable, non-PII ID of at most 64 UTF-8 bytes. An optional `resolvePendingRegistrationUser` resolver supports passkey-first signup for users without an existing session; it must resolve the pending user from server-side state, never raw client input.
 
-Forward POST `/webauthn/registration/options`, `/webauthn/registration/verify`, `/webauthn/authentication/options`, and `/webauthn/authentication/verify` to the returned handler. It verifies the configured origin and RP ID, requires user verification, and uses one-use challenges. Credential IDs must be unique and counter updates atomic compare-and-set operations. Schedule the returned `cleanupExpired()` method.
+Forward POST `/webauthn/registration/options`, `/webauthn/registration/verify`, `/webauthn/authentication/options`, and `/webauthn/authentication/verify` to the returned handler's `handle(request)` method (unlike the callable OIDC/OAuth2/Steam handlers, WebAuthn returns `{ handle, cleanupExpired }`), passing the full `/webauthn/*` path unstripped. It verifies the configured origin and RP ID, requires user verification, and uses one-use challenges. Credential IDs must be unique and counter updates atomic compare-and-set operations. Schedule the returned `cleanupExpired()` method.
 
 ## Public entry points
 
@@ -314,8 +405,12 @@ Forward POST `/webauthn/registration/options`, `/webauthn/registration/verify`, 
 - `@shtora/auth/oauth2`: `createOAuth2`, provider presets (`createGitHubOAuth2`, `createDiscordOAuth2`, `createSpotifyOAuth2`), configuration helpers (`githubOAuth2Config`, `discordOAuth2Config`, `spotifyOAuth2Config`), typed profiles (`GitHubProfile`, `DiscordProfile`, `SpotifyProfile`), and OAuth2 transaction-store, tokens, configuration, and handler types.
 - `@shtora/auth/steam`: `createSteamAuth` and Steam configuration, profile, player summary, and handler types.
 - `@shtora/auth/webauthn`: `createWebAuthn` and WebAuthn challenge-store, credential-store, options, and user types.
+- `@shtora/auth/d1`: `createD1Stores` and D1-backed implementations of the persistent store contracts.
+- `@shtora/auth/postgres`: `createPostgresStores`, `PostgresConnection`, and PostgreSQL-backed implementations of the persistent store contracts.
 
-Install `openid-client` for `@shtora/auth/oidc` and `@simplewebauthn/server` for `@shtora/auth/webauthn`. The core entry point, `@shtora/auth/oauth2`, and `@shtora/auth/steam` require zero external dependencies.
+Install `openid-client` for `@shtora/auth/oidc`, `@simplewebauthn/server` for `@shtora/auth/webauthn`, `@cloudflare/workers-types` for D1 adapter types, and `pg` for the Hyperdrive/PostgreSQL example. The core entry point and the OAuth2/Steam modules do not load database clients.
+
+The package declares `engines.node >= 24`, which CI tests. The `pg` peer floor is the version this package's own PostgreSQL tests run against, not a claim about every 8.x release.
 
 
 

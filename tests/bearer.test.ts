@@ -64,6 +64,17 @@ function setup(overrides: Partial<AuthOptions<TestUser>> = {}) {
         if (session.userId === userId) sessions.delete(hash);
       }
     },
+    async rotate({ currentTokenHash, replacement, nowMs }) {
+      const current = sessions.get(currentTokenHash);
+      if (!current || current.expiresAtMs <= nowMs || current.userId !== replacement.userId ||
+          current.createdAtMs !== replacement.createdAtMs || replacement.tokenIssuedAtMs !== nowMs ||
+          sessions.has(replacement.tokenHash)) {
+        return false;
+      }
+      sessions.delete(currentTokenHash);
+      sessions.set(replacement.tokenHash, replacement);
+      return true;
+    },
     async deleteExpired() {},
   };
 
@@ -243,7 +254,6 @@ describe("Bearer token authentication in createAuth", () => {
     );
     const { sessionToken } = (await loginRes.json()) as { sessionToken: string };
 
-    // List sessions via Bearer
     const listRes = await auth.handle(
       new Request(`${origin}/api/auth/sessions`, {
         headers: { Authorization: `Bearer ${sessionToken}` },
@@ -254,7 +264,6 @@ describe("Bearer token authentication in createAuth", () => {
     expect(listBody.sessions).toHaveLength(1);
     const sessionId = listBody.sessions[0]!.id;
 
-    // Delete single session via Bearer without Origin
     const deleteOne = await auth.handle(
       new Request(`${origin}/api/auth/sessions/${sessionId}`, {
         method: "DELETE",
@@ -297,39 +306,44 @@ describe("Bearer token authentication in createAuth", () => {
   });
 
   test("session rotation via Bearer returns sessionToken and Authentication-Info header", async () => {
-    const { auth } = setup({ sessionRotationSeconds: 1 });
-    await auth.handle(
-      new Request(`${origin}/api/auth/register`, {
-        method: "POST",
-        headers: { Origin: origin, "Content-Type": "application/json" },
-        body: JSON.stringify({ email: "mobile@example.test", password }),
-      }),
-    );
+    const originalNow = Date.now;
+    const fixedNow = 1_700_000_000_000;
+    Date.now = () => fixedNow;
+    try {
+      const { auth } = setup({ sessionRotationSeconds: 1 });
+      await auth.handle(
+        new Request(`${origin}/api/auth/register`, {
+          method: "POST",
+          headers: { Origin: origin, "Content-Type": "application/json" },
+          body: JSON.stringify({ email: "mobile@example.test", password }),
+        }),
+      );
 
-    const loginRes = await auth.handle(
-      new Request(`${origin}/api/auth/login`, {
-        method: "POST",
-        headers: { Origin: origin, "Content-Type": "application/json", "X-Auth-Mode": "bearer" },
-        body: JSON.stringify({ email: "mobile@example.test", password }),
-      }),
-    );
-    const { sessionToken } = (await loginRes.json()) as { sessionToken: string };
+      const loginRes = await auth.handle(
+        new Request(`${origin}/api/auth/login`, {
+          method: "POST",
+          headers: { Origin: origin, "Content-Type": "application/json", "X-Auth-Mode": "bearer" },
+          body: JSON.stringify({ email: "mobile@example.test", password }),
+        }),
+      );
+      const { sessionToken } = (await loginRes.json()) as { sessionToken: string };
+      Date.now = () => fixedNow + 1100;
 
-    // Wait 1.1s for rotation window
-    await new Promise((resolve) => setTimeout(resolve, 1100));
+      const rotatedRes = await auth.handle(
+        new Request(`${origin}/api/auth/session`, {
+          headers: { Authorization: `Bearer ${sessionToken}` },
+        }),
+      );
 
-    const rotatedRes = await auth.handle(
-      new Request(`${origin}/api/auth/session`, {
-        headers: { Authorization: `Bearer ${sessionToken}` },
-      }),
-    );
-
-    expect(rotatedRes.status).toBe(200);
-    const body = (await rotatedRes.json()) as { user: { email: string }; sessionToken?: string };
-    expect(body.user.email).toBe("mobile@example.test");
-    expect(body.sessionToken).toBeDefined();
-    expect(body.sessionToken).not.toBe(sessionToken);
-    expect(rotatedRes.headers.get("authentication-info")).toBe(`next-token="${body.sessionToken}"`);
+      expect(rotatedRes.status).toBe(200);
+      const body = (await rotatedRes.json()) as { user: { email: string }; sessionToken?: string };
+      expect(body.user.email).toBe("mobile@example.test");
+      expect(body.sessionToken).toBeDefined();
+      expect(body.sessionToken).not.toBe(sessionToken);
+      expect(rotatedRes.headers.get("authentication-info")).toBe(`next-token="${body.sessionToken}"`);
+    } finally {
+      Date.now = originalNow;
+    }
   });
 
   test("disabling allowBearer rejects Bearer authentication", async () => {
@@ -378,7 +392,6 @@ describe("Bearer token authentication in createAuth", () => {
     );
     const { sessionToken } = (await loginRes.json()) as { sessionToken: string };
 
-    // Explicit cross-origin header with bearer token:
     const blockedRes = await auth.handle(
       new Request(`${origin}/api/auth/sessions`, {
         method: "DELETE",

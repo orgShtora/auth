@@ -60,6 +60,10 @@ function normalizeAllowedHosts(hosts: readonly string[] | undefined): ReadonlySe
   }));
 }
 
+/**
+ * Creates the Fetch auth API while leaving user records, password hashing,
+ * and credential verification to the application.
+ */
 export function createAuth<User extends AuthUser>(options: AuthOptions<User>): AuthApi {
   const basePath = options.basePath ?? defaultBasePath;
   const cookieName = options.cookieName ?? defaultCookieName;
@@ -131,6 +135,9 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
       (!Number.isInteger(options.sessionRotationSeconds) || options.sessionRotationSeconds < 1)) {
     throw new RangeError("sessionRotationSeconds must be a positive integer");
   }
+  if (options.sessionRotationSeconds !== undefined && !options.sessions.rotate) {
+    throw new TypeError("sessions.rotate is required when sessionRotationSeconds is configured");
+  }
   const totpOptions = options.totp && {
     ...options.totp,
     digits: options.totp.digits ?? defaultTotpDigits,
@@ -143,8 +150,8 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
       throw new TypeError("totp.issuer must be a non-empty string");
     }
     if (totpOptions.digits !== 6 && totpOptions.digits !== 8) throw new TypeError("totp.digits must be 6 or 8");
-    if (!Number.isInteger(totpOptions.periodSeconds) || totpOptions.periodSeconds < 1) {
-      throw new RangeError("totp.periodSeconds must be a positive integer");
+    if (!Number.isSafeInteger(totpOptions.periodSeconds) || totpOptions.periodSeconds < 1) {
+      throw new RangeError("totp.periodSeconds must be a positive safe integer");
     }
     if (!Number.isInteger(totpOptions.skew) || totpOptions.skew < 0 || totpOptions.skew > 10) {
       throw new RangeError("totp.skew must be an integer between 0 and 10");
@@ -152,6 +159,13 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
     if (!Number.isInteger(totpOptions.recoveryCodeCount) || totpOptions.recoveryCodeCount < 1 ||
         totpOptions.recoveryCodeCount > 100) {
       throw new RangeError("totp.recoveryCodeCount must be an integer between 1 and 100");
+    }
+    if (totpOptions.requireFreshSessionSeconds !== undefined &&
+        (!Number.isSafeInteger(totpOptions.requireFreshSessionSeconds) || totpOptions.requireFreshSessionSeconds < 1)) {
+      throw new RangeError("totp.requireFreshSessionSeconds must be a positive safe integer");
+    }
+    if (typeof totpOptions.store.consumeAcceptedStep !== "function") {
+      throw new TypeError("totp.store.consumeAcceptedStep is required to reject replayed codes");
     }
   }
   const sessionIdleMs = options.sessionIdleSeconds !== undefined ? options.sessionIdleSeconds * 1000 : undefined;
@@ -346,23 +360,36 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
     if (!details) return null;
     if (sessionRotationMs === undefined) return { user: details.user };
     const { token, transport } = extractSessionToken(request, cookieName, allowBearer);
-    if (!token) return { user: details.user };
+    if (!token) return null;
     const tokenHash = await hashSessionToken(token);
-    const current = await options.sessions.findByTokenHash(tokenHash);
-    if (!current) return { user: details.user };
+    let current: StoredSession | null;
+    try {
+      current = await options.sessions.findByTokenHash(tokenHash);
+    } catch (error) {
+      await report("sessionRotation", error);
+      throw error;
+    }
+    if (!current) return null;
     const now = Date.now();
-    if (now - current.createdAtMs < sessionRotationMs) return { user: details.user };
+    if (now - (current.tokenIssuedAtMs ?? current.createdAtMs) < sessionRotationMs) return { user: details.user };
     const replacementToken = createSessionToken();
     const replacement: StoredSession = {
       id: createSessionToken(),
       tokenHash: await hashSessionToken(replacementToken),
       userId: current.userId,
-      createdAtMs: now,
+      createdAtMs: current.createdAtMs,
       expiresAtMs: Math.min(current.createdAtMs + sessionTtlSeconds * 1000,
         now + (options.sessionIdleSeconds ?? sessionTtlSeconds) * 1000),
+      tokenIssuedAtMs: now,
     };
-    await options.sessions.create(replacement);
-    await options.sessions.deleteByTokenHash(tokenHash);
+    let rotated: boolean;
+    try {
+      rotated = await options.sessions.rotate!({ currentTokenHash: tokenHash, replacement, nowMs: now });
+    } catch (error) {
+      await report("sessionRotation", error);
+      throw error;
+    }
+    if (!rotated) return null;
     if (transport === "bearer") {
       return {
         user: details.user,
@@ -424,7 +451,6 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
   async function register(request: Request): Promise<Response> {
     const credentials = parseRegistrationCredentials(await readJson(request, maxRequestBytes), registrationMode);
     requirePasswordPolicy(credentials.password);
-    await requireUnblockedPassword(credentials.password, request);
     const identifier: AuthIdentifier = credentials.email !== undefined
       ? { type: "email", value: credentials.email }
       : { type: "username", value: credentials.username! };
@@ -433,6 +459,7 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
       await recordAuthEvent({ type: "registration", outcome: "blocked", identifierType: identifier.type, atMs: Date.now() });
       return limited;
     }
+    await requireUnblockedPassword(credentials.password, request);
     if (!(await passPolicies(credentials.email, request))) {
       await recordAuthEvent({ type: "registration", outcome: "policy_blocked", identifierType: identifier.type, atMs: Date.now() });
       return response({ status: "accepted" }, 202);
@@ -491,6 +518,8 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
     const flow = options.emailVerification;
     if (!flow) return response({ error: "not_found" }, 404);
     const token = parseActionTokenRequest(await readJson(request, maxRequestBytes));
+    const limited = await rateLimit("email-verification", { type: "email", value: "" }, request);
+    if (limited) return limited;
     const consumed = await flow.tokens.consume({
       purpose: "email-verification",
       tokenHash: await hashSessionToken(token),
@@ -530,6 +559,8 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
     const flow = options.passwordReset;
     if (!flow) return response({ error: "not_found" }, 404);
     const { token, password } = parsePasswordReset(await readJson(request, maxRequestBytes));
+    const limited = await rateLimit("password-reset", { type: "email", value: "" }, request);
+    if (limited) return limited;
     requirePasswordPolicy(password);
     await requireUnblockedPassword(password, request);
     const consumed = await flow.tokens.consume({
@@ -541,8 +572,11 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
     const user = await options.users.findById(consumed.userId);
     if (!user) return response({ error: "invalid_token" }, 400);
 
-    await options.sessions.deleteByUserId(user.id);
+    // Install the new credential before revoking sessions, so a login that is
+    // already in flight cannot issue a session against the old password after
+    // its sessions were revoked.
     await flow.setPassword({ userId: user.id, password });
+    await options.sessions.deleteByUserId(user.id);
     return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
   }
 
@@ -595,10 +629,17 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
     }
 
     const user = await options.users.findByIdentifier(identifier);
+    const credentialGeneration = user && options.credentials.credentialGeneration
+      ? await options.credentials.credentialGeneration(user)
+      : undefined;
     const verified = await options.credentials.verify({ identifier, password, user });
     if (user) assertUserIdentity(user);
     const policyAllowed = await passPolicies(identifier.type === "email" ? identifier.value : user?.email, request);
-    if (!user || !verified || !policyAllowed ||
+    // A password reset that landed during verification must not yield a session
+    // built against the superseded credential.
+    const superseded = user !== null && options.credentials.credentialGeneration !== undefined &&
+      await options.credentials.credentialGeneration(user) !== credentialGeneration;
+    if (!user || !verified || superseded || !policyAllowed ||
         (options.emailVerification && !options.emailVerification.isVerified(user))) {
       await recordAuthEvent({ type: "login", outcome: "rejected", identifierType: identifier.type, atMs: Date.now() });
       return response({ error: "invalid_credentials" }, 401);
@@ -627,14 +668,21 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
     return result;
   }
 
-  function userIdentifier(user: User): AuthIdentifier {
-    return user.email !== undefined ? { type: "email", value: user.email } : { type: "username", value: user.username! };
+  async function requireFreshTotpSession(request: Request): Promise<AuthenticatedSession | Response> {
+    const details = await getSessionDetails(request);
+    if (!details) return response({ error: "unauthenticated" }, 401);
+    if (totpOptions?.requireFreshSessionSeconds !== undefined &&
+        !isSessionFresh(details, totpOptions.requireFreshSessionSeconds)) {
+      return response({ error: "unauthenticated" }, 401);
+    }
+    return details;
   }
 
   async function totpEnroll(request: Request): Promise<Response> {
     if (!totpOptions) return response({ error: "not_found" }, 404);
-    const user = await getSession(request);
-    if (!user) return response({ error: "unauthenticated" }, 401);
+    const sessionOrFailure = await requireFreshTotpSession(request);
+    if (sessionOrFailure instanceof Response) return sessionOrFailure;
+    const user = sessionOrFailure.user;
     const existing = await totpOptions.store.get(user.id);
     if (existing?.confirmed) return response({ error: "invalid_request" }, 400);
     const secret = createTotpSecret();
@@ -663,35 +711,41 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
 
   async function totpConfirm(request: Request): Promise<Response> {
     if (!totpOptions) return response({ error: "not_found" }, 404);
-    const user = await getSession(request);
-    if (!user) return response({ error: "unauthenticated" }, 401);
+    const sessionOrFailure = await requireFreshTotpSession(request);
+    if (sessionOrFailure instanceof Response) return sessionOrFailure;
+    const user = sessionOrFailure.user;
     const code = parseOtpCode(objectFields(await readJson(request, maxRequestBytes)).code);
     const record = await totpOptions.store.get(user.id);
     if (!record || record.confirmed) return response({ error: "invalid_request" }, 400);
-    const valid = await verifyTotp({
+    const limited = await rateLimit("totp", { type: "email", value: "" }, request);
+    if (limited) return limited;
+    if (!await verifyTotp({
       secret: record.secret,
       token: code,
       digits: totpOptions.digits,
       periodSeconds: totpOptions.periodSeconds,
       skew: totpOptions.skew,
       nowMs: Date.now(),
-    });
-    if (!valid) return response({ error: "invalid_request" }, 400);
+    })) return response({ error: "invalid_request" }, 400);
+    // Confirming an enrollment is not a sign-in; only /totp/verify claims a time step.
     await totpOptions.store.set(user.id, { ...record, confirmed: true });
     return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
   }
 
   async function totpDisable(request: Request): Promise<Response> {
     if (!totpOptions) return response({ error: "not_found" }, 404);
-    const user = await getSession(request);
-    if (!user) return response({ error: "unauthenticated" }, 401);
+    const sessionOrFailure = await requireFreshTotpSession(request);
+    if (sessionOrFailure instanceof Response) return sessionOrFailure;
+    const user = sessionOrFailure.user;
     const fields = objectFields(await readJson(request, maxRequestBytes));
     const code = typeof fields.code === "string" ? fields.code : "";
     const record = await totpOptions.store.get(user.id);
     if (!record) return response({ error: "invalid_request" }, 400);
     const appUser = await options.users.findById(user.id);
     if (!appUser) return response({ error: "invalid_request" }, 400);
-    let verified = await verifyTotp({
+    const limited = await rateLimit("totp", { type: "email", value: "" }, request);
+    if (limited) return limited;
+    const matched = await verifyTotp({
       secret: record.secret,
       token: code,
       digits: totpOptions.digits,
@@ -699,13 +753,14 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
       skew: totpOptions.skew,
       nowMs: Date.now(),
     });
-    if (!verified && /^[A-Z2-7]{10}$/.test(code.toUpperCase().replace(/[ -]/g, ""))) {
-      verified = await totpOptions.store.consumeRecoveryCode(
+    let accepted = matched !== null;
+    if (!accepted && /^[A-Z2-7]{10}$/.test(code.toUpperCase().replace(/[ -]/g, ""))) {
+      accepted = await totpOptions.store.consumeRecoveryCode(
         user.id,
         await hashSessionToken(normalizeRecoveryCode(code)),
       );
     }
-    if (!verified) return response({ error: "invalid_request" }, 400);
+    if (!accepted) return response({ error: "invalid_request" }, 400);
     await totpOptions.store.delete(user.id);
     return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
   }
@@ -713,19 +768,26 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
   async function totpVerify(request: Request): Promise<Response> {
     if (!totpOptions) return response({ error: "not_found" }, 404);
     const { challengeToken, code } = parseTotpVerifyRequest(await readJson(request, maxRequestBytes));
+    const tokenHash = await hashSessionToken(challengeToken);
+    // Rate-limit by IP before consuming the one-use challenge so a throttled
+    // request does not silently burn the challenge.
+    const limitedEarly = await rateLimit("totp", { type: "email", value: "" }, request);
+    if (limitedEarly) return limitedEarly;
     const consumed = await totpOptions.challengeTokens.consume({
       purpose: "totp-challenge",
-      tokenHash: await hashSessionToken(challengeToken),
+      tokenHash,
       nowMs: Date.now(),
     });
     if (!consumed) return response({ error: "invalid_token" }, 400);
     const user = await options.users.findById(consumed.userId);
     if (!user) return response({ error: "invalid_token" }, 400);
-    const limited = await rateLimit("totp", userIdentifier(user), request);
-    if (limited) return limited;
+    if (!(await passPolicies(user.email, request))) return response({ error: "invalid_credentials" }, 401);
     const record = await totpOptions.store.get(user.id);
     if (!record?.confirmed) return response({ error: "invalid_credentials" }, 401);
-    let verified = await verifyTotp({
+    if (options.emailVerification && !options.emailVerification.isVerified(user)) {
+      return response({ error: "invalid_credentials" }, 401);
+    }
+    const matched = await verifyTotp({
       secret: record.secret,
       token: code,
       digits: totpOptions.digits,
@@ -733,16 +795,22 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
       skew: totpOptions.skew,
       nowMs: Date.now(),
     });
-    if (!verified && /^[A-Z2-7]{10}$/.test(code.toUpperCase().replace(/[ -]/g, ""))) {
-      verified = await totpOptions.store.consumeRecoveryCode(
+    let accepted = matched !== null;
+    if (matched) {
+      // Claiming the matched time step atomically means the same code cannot be
+      // replayed from a later challenge while it stays inside the skew window.
+      // Every check that can reject the sign-in runs first, so a rejection never
+      // burns the user's time step.
+      if (!await totpOptions.store.consumeAcceptedStep(user.id, matched.step)) {
+        return response({ error: "invalid_credentials" }, 401);
+      }
+    } else if (/^[A-Z2-7]{10}$/.test(code.toUpperCase().replace(/[ -]/g, ""))) {
+      accepted = await totpOptions.store.consumeRecoveryCode(
         user.id,
         await hashSessionToken(normalizeRecoveryCode(code)),
       );
     }
-    if (!verified) return response({ error: "invalid_credentials" }, 401);
-    if (options.emailVerification && !options.emailVerification.isVerified(user)) {
-      return response({ error: "invalid_credentials" }, 401);
-    }
+    if (!accepted) return response({ error: "invalid_credentials" }, 401);
     return createSessionForUser(user, request);
   }
 

@@ -1,0 +1,15 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": ["@cloudflare/workers-types", "@cloudflare/vitest-plugin/types", "node"],
+    "noEmit": true
+  },
+  "include": [
+    "src/**/*.ts",
+    "tests/store-contracts.ts",
+    "worker-tests/**/*.ts",
+    "examples/cloudflare-worker/src/**/*.ts",
+    "vitest.config.ts"
+  ],
+  "exclude": ["node_modules", "dist"]
+}

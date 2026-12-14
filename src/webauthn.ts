@@ -154,7 +154,10 @@ async function readJson(request: Request): Promise<Record<string, unknown> | nul
 
 function isLoopback(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  return host === "localhost" || host.endsWith(".localhost") || host === "::1" || host.startsWith("127.");
+  const octets = host.split(".");
+  const isLoopbackIpv4 = octets.length === 4 && octets[0] === "127" &&
+    octets.every((octet) => /^\d{1,3}$/.test(octet) && Number(octet) <= 255);
+  return host === "localhost" || host.endsWith(".localhost") || host === "::1" || isLoopbackIpv4;
 }
 
 async function report(options: WebAuthnOptions, operation: string, error: unknown): Promise<void> {

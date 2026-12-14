@@ -28,6 +28,7 @@ export type {
   AuthOptions,
   AuthRateLimiter,
   AuthRequestRateLimitAction,
+  AuthRequestRateLimiter,
   AuthIdentifier,
   AuthUser,
   CredentialVerifier,

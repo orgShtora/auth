@@ -12,6 +12,7 @@ permissions:
 jobs:
   checks:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Check out repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -20,15 +21,120 @@ jobs:
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Run tests
-        run: bun test
+      - name: Run unit tests
+        run: bun run test
+
+      - name: Coverage floor
+        shell: bash
+        run: |
+          set +e
+          bun run test:coverage > coverage.txt 2>&1
+          status=$?
+          set -e
+          cat coverage.txt
+          test "$status" -eq 0
+          line_pct="$(grep '^All files' coverage.txt | awk -F'|' '{print $3}' | tr -d ' %')"
+          awk -v v="$line_pct" 'BEGIN { if (v + 0 < 85) { print "line coverage " v "% is below the 85% floor"; exit 1 } }'
 
       - name: Typecheck
         run: bun run typecheck
 
       - name: Build
         run: bun run build
+
+      - name: Typecheck package consumer declarations
+        run: bun run typecheck:consumer
+
+      - name: Set up Node.js for package smoke test
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+
+      - name: Inspect npm package contents
+        run: npm pack --dry-run
+
+      - name: Verify packed adapter imports
+        shell: bash
+        run: |
+          set -euo pipefail
+          pack_dir="$(mktemp -d)"
+          consumer_dir="$(mktemp -d)"
+          npm pack --json --pack-destination "$pack_dir" > "$pack_dir/pack.json"
+          package_file="$(node -e 'const fs = require("node:fs"); process.stdout.write(JSON.parse(fs.readFileSync(process.argv[1], "utf8"))[0].filename)' "$pack_dir/pack.json")"
+          cd "$consumer_dir"
+          npm init --yes >/dev/null
+          npm install --no-audit --no-fund "$pack_dir/$package_file" @cloudflare/workers-types@5.20261209.1 pg@8.23.1 openid-client@6.0.0 @simplewebauthn/server@14.0.3
+          node --input-type=module -e 'for (const specifier of ["@shtora/auth", "@shtora/auth/oidc", "@shtora/auth/oauth2", "@shtora/auth/steam", "@shtora/auth/webauthn", "@shtora/auth/d1", "@shtora/auth/postgres"]) await import(specifier)'
+
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: auth_test
+          POSTGRES_PASSWORD: auth_test
+          POSTGRES_DB: auth_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U auth_test -d auth_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Run PostgreSQL adapter tests
+        run: bun run test:postgres
+        env:
+          AUTH_POSTGRES_TEST_URL: postgres://auth_test:auth_test@localhost:5432/auth_test
+
+  workers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Set up Node.js for workerd tests
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+
+      - name: Build
+        run: bun run build
+
+      - name: Typecheck Worker integration
+        run: npm run typecheck:workers
+
+      - name: Run Worker integration tests
+        run: npm run test:workers

@@ -66,6 +66,21 @@ function setup(overrides: Partial<AuthOptions<TestUser>> = {}) {
         if (session.userId === userId) sessions.delete(hash);
       }
     },
+    async rotate({ currentTokenHash, replacement, nowMs }) {
+      const current = sessions.get(currentTokenHash);
+      if (!current || current.expiresAtMs <= nowMs || current.userId !== replacement.userId ||
+          current.createdAtMs !== replacement.createdAtMs || replacement.tokenIssuedAtMs !== nowMs ||
+          sessions.has(replacement.tokenHash)) {
+        return false;
+      }
+      sessions.delete(currentTokenHash);
+      sessions.set(replacement.tokenHash, replacement);
+      return true;
+    },
+    async refreshExpiry({ tokenHash, expiresAtMs }) {
+      const current = sessions.get(tokenHash);
+      if (current && expiresAtMs > current.expiresAtMs) sessions.set(tokenHash, { ...current, expiresAtMs });
+    },
     async deleteExpired({ nowMs, limit }) {
       let removed = 0;
       for (const [hash, session] of sessions) {
@@ -94,6 +109,7 @@ function setup(overrides: Partial<AuthOptions<TestUser>> = {}) {
     byUsername,
     byId,
     sessions,
+    sessionStore,
     verifierInputs,
     setAllowedPassword(password: string) { allowedPassword = password; },
   };
@@ -461,6 +477,41 @@ describe("@shtora/auth", () => {
     });
   });
 
+  test("idle expiry refresh is monotonic and capped by absolute session lifetime", async () => {
+    const fixedNow = 1_700_000_000_000;
+    const originalNow = Date.now;
+    Date.now = () => fixedNow;
+    try {
+      const { auth, sessions } = setup({ sessionTtlSeconds: 120, sessionIdleSeconds: 30 });
+      await register(auth);
+      const signedIn = await login(auth);
+      const token = signedIn.headers.get("set-cookie")?.match(/__Host-shtora\.session=([a-f0-9]{64})/)?.[1] as string;
+      const [stored] = sessions.values();
+      expect(stored?.expiresAtMs).toBe(fixedNow + 30_000);
+      expect(signedIn.headers.get("set-cookie")).toContain("Max-Age=120");
+
+      const requestWithSession = () => request("/api/auth/session", {
+        headers: { Cookie: `__Host-shtora.session=${token}` },
+      });
+      Date.now = () => fixedNow + 20_000;
+      const active = await auth.getSessionDetails(requestWithSession());
+      expect(active?.expiresAtMs).toBe(fixedNow + 50_000);
+
+      for (const seconds of [40, 60, 80, 100]) {
+        Date.now = () => fixedNow + seconds * 1000;
+        const active = await auth.getSessionDetails(requestWithSession());
+        const expectedExpiry = Math.min(fixedNow + (seconds + 30) * 1000, fixedNow + 120_000);
+        expect(active?.expiresAtMs).toBe(expectedExpiry);
+      }
+
+      Date.now = () => fixedNow + 120_000;
+      expect(await auth.getSessionDetails(requestWithSession())).toBeNull();
+      expect(sessions.size).toBe(0);
+    } finally {
+      Date.now = originalNow;
+    }
+  });
+
   test("revokes sessions on logout and clears the matching cookie", async () => {
     const { auth, sessions } = setup();
     await register(auth);
@@ -674,6 +725,40 @@ describe("@shtora/auth", () => {
     expect((await auth.handle(request("/api/auth/not-a-route"))).status).toBe(404);
     expect((await auth.handle(request("/api/auth/login", { method: "GET" }))).status).toBe(405);
   });
+  test("rate limits registrations before password blocklist checks", async () => {
+    let blocklistCalls = 0;
+    const { auth } = setup({
+      resolveClientIp: () => "192.0.2.1",
+      rateLimiter: { async check() { return { allowed: false }; } },
+      async passwordBlocklist() {
+        blocklistCalls += 1;
+        return false;
+      },
+    });
+
+    const result = await register(auth);
+
+    expect(result.status).toBe(429);
+    expect(blocklistCalls).toBe(0);
+  });
+
+  test("checks the password blocklist after an allowed registration limit", async () => {
+    let blocklistCalls = 0;
+    const { auth } = setup({
+      resolveClientIp: () => "192.0.2.1",
+      rateLimiter: { async check() { return { allowed: true }; } },
+      async passwordBlocklist() {
+        blocklistCalls += 1;
+        return true;
+      },
+    });
+
+    const result = await register(auth);
+
+    expect(result.status).toBe(400);
+    expect(blocklistCalls).toBe(1);
+  });
+
   test("rate limits before policies and exposes Retry-After", async () => {
     const { auth, byEmail } = setup({
       resolveClientIp: () => "192.0.2.1",
@@ -700,6 +785,183 @@ describe("@shtora/auth", () => {
     expect(sessions.size).toBe(1);
     expect((await auth.handle(request("/api/auth/sessions", { method: "DELETE", headers }))).status).toBe(204);
     expect(sessions.size).toBe(0);
+  });
+
+  test("requires atomic rotation only when session rotation is configured", () => {
+    const sessions: SessionStore = {
+      async create() {},
+      async findByTokenHash() { return null; },
+      async deleteByTokenHash() {},
+      async listByUserId() { return []; },
+      async deleteByIdForUser() {},
+      async deleteByUserId() {},
+      async deleteExpired() {},
+    };
+
+    expect(() => setup({ sessions })).not.toThrow();
+    expect(() => setup({ sessions, sessionRotationSeconds: 1 })).toThrow(
+      "sessions.rotate is required when sessionRotationSeconds is configured",
+    );
+  });
+
+  test("reports rotation storage failures without issuing a successor", async () => {
+    const fixedNow = 1_700_000_000_000;
+    const originalNow = Date.now;
+    const reported: Array<{ operation: string; error: unknown }> = [];
+    Date.now = () => fixedNow;
+    try {
+      const { auth, sessions, sessionStore } = setup({
+        sessionRotationSeconds: 1,
+        onError(event) { reported.push(event); },
+      });
+      await register(auth);
+      const signedIn = await login(auth);
+      const token = signedIn.headers.get("set-cookie")?.match(/=([a-f0-9]{64})/)?.[1] as string;
+      const failure = new Error("rotation store unavailable");
+      sessionStore.rotate = async () => { throw failure; };
+      Date.now = () => fixedNow + 1000;
+
+      const result = await auth.handle(request("/api/auth/session", {
+        headers: { Cookie: `__Host-shtora.session=${token}` },
+      }));
+
+      expect(result.status).toBe(500);
+      expect(result.headers.get("set-cookie")).toBeNull();
+      expect(result.headers.get("Authentication-Info")).toBeNull();
+      expect(sessions.size).toBe(1);
+      expect(reported).toHaveLength(1);
+      expect(reported[0]?.operation).toBe("sessionRotation");
+      expect(reported[0]?.error).toBe(failure);
+    } finally {
+      Date.now = originalNow;
+    }
+  });
+
+  test("rotates a cookie session only once for concurrent requests", async () => {
+    const fixedNow = 1_700_000_000_000;
+    const originalNow = Date.now;
+    const sessions = new Map<string, StoredSession>();
+    let oldTokenHash: string | null = null;
+    let rotationLookupCount = 0;
+    let releaseRotationLookups: () => void = () => {};
+    const rotationLookupsReady = new Promise<void>((resolve) => { releaseRotationLookups = resolve; });
+    const store: SessionStore = {
+      async create(session) { sessions.set(session.tokenHash, session); },
+      async findByTokenHash(tokenHash) {
+        const session = sessions.get(tokenHash) ?? null;
+        if (tokenHash === oldTokenHash) {
+          rotationLookupCount += 1;
+          if (rotationLookupCount === 4) releaseRotationLookups();
+          if (rotationLookupCount >= 3) await rotationLookupsReady;
+        }
+        return session;
+      },
+      async deleteByTokenHash(tokenHash) { sessions.delete(tokenHash); },
+      async listByUserId(userId) { return [...sessions.values()].filter((session) => session.userId === userId); },
+      async deleteByIdForUser(id, userId) {
+        for (const [tokenHash, session] of sessions) {
+          if (session.id === id && session.userId === userId) sessions.delete(tokenHash);
+        }
+      },
+      async deleteByUserId(userId) {
+        for (const [tokenHash, session] of sessions) {
+          if (session.userId === userId) sessions.delete(tokenHash);
+        }
+      },
+      async deleteExpired({ nowMs, limit }) {
+        let deleted = 0;
+        for (const [tokenHash, session] of sessions) {
+          if (session.expiresAtMs <= nowMs && deleted < limit) {
+            sessions.delete(tokenHash);
+            deleted += 1;
+          }
+        }
+      },
+      async rotate({ currentTokenHash, replacement, nowMs }) {
+        const current = sessions.get(currentTokenHash);
+        if (!current || current.expiresAtMs <= nowMs || current.userId !== replacement.userId ||
+          current.createdAtMs !== replacement.createdAtMs || replacement.tokenIssuedAtMs !== nowMs ||
+          sessions.has(replacement.tokenHash)) {
+          return false;
+        }
+        sessions.delete(currentTokenHash);
+        sessions.set(replacement.tokenHash, replacement);
+        return true;
+      },
+    };
+    Date.now = () => fixedNow;
+    try {
+      const { auth } = setup({ sessions: store, sessionRotationSeconds: 1 });
+      await register(auth);
+      const signedIn = await login(auth);
+      const oldToken = signedIn.headers.get("set-cookie")?.match(/=([a-f0-9]{64})/)?.[1] as string;
+      const oldTokenHashBytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(oldToken));
+      oldTokenHash = Array.from(new Uint8Array(oldTokenHashBytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
+      Date.now = () => fixedNow + 1000;
+
+      const responses = await Promise.all(Array.from({ length: 2 }, () =>
+        auth.handle(request("/api/auth/session", { headers: { Cookie: `__Host-shtora.session=${oldToken}` } }))));
+
+      expect(rotationLookupCount).toBe(4);
+      expect(responses.map(({ status }) => status).sort()).toEqual([200, 401]);
+      const loserResponse = responses.find(({ status }) => status === 401);
+      expect(loserResponse?.headers.get("set-cookie")).toBeNull();
+      expect(loserResponse?.headers.get("Authentication-Info")).toBeNull();
+      expect(sessions.size).toBe(1);
+      expect(sessions.has(oldTokenHash)).toBe(false);
+      expect(responses.find(({ status }) => status === 200)?.headers.get("set-cookie")).toContain("__Host-shtora.session=");
+    } finally {
+      Date.now = originalNow;
+    }
+  });
+
+  test("rotation preserves original session creation time and absolute lifetime", async () => {
+    const fixedNow = 1_700_000_000_000;
+    const originalNow = Date.now;
+    Date.now = () => fixedNow;
+    try {
+      const { auth, sessions } = setup({ sessionTtlSeconds: 5, sessionRotationSeconds: 1 });
+      await register(auth);
+      const signedIn = await login(auth);
+      const firstToken = signedIn.headers.get("set-cookie")?.match(/=([a-f0-9]{64})/)?.[1] as string;
+
+      Date.now = () => fixedNow + 1000;
+      const firstRotation = await auth.handle(request("/api/auth/session", {
+        headers: { Cookie: `__Host-shtora.session=${firstToken}` },
+      }));
+      expect(firstRotation.status).toBe(200);
+      const secondToken = firstRotation.headers.get("set-cookie")?.match(/=([a-f0-9]{64})/)?.[1] as string;
+      let [stored] = sessions.values();
+      expect(stored?.createdAtMs).toBe(fixedNow);
+      expect(stored?.tokenIssuedAtMs).toBe(fixedNow + 1000);
+      expect(stored?.expiresAtMs).toBe(fixedNow + 5000);
+
+      Date.now = () => fixedNow + 2000;
+      const secondRotation = await auth.handle(request("/api/auth/session", {
+        headers: { Cookie: `__Host-shtora.session=${secondToken}` },
+      }));
+      expect(secondRotation.status).toBe(200);
+      const thirdToken = secondRotation.headers.get("set-cookie")?.match(/=([a-f0-9]{64})/)?.[1] as string;
+      [stored] = sessions.values();
+      expect(stored?.createdAtMs).toBe(fixedNow);
+      expect(stored?.tokenIssuedAtMs).toBe(fixedNow + 2000);
+      expect(stored?.expiresAtMs).toBe(fixedNow + 5000);
+
+      Date.now = () => fixedNow + 4000;
+      const details = await auth.getSessionDetails(request("/api/auth/session", {
+        headers: { Cookie: `__Host-shtora.session=${thirdToken}` },
+      }));
+      expect(details?.createdAtMs).toBe(fixedNow);
+      expect(isSessionFresh(details!, 1, fixedNow + 4000)).toBe(false);
+
+      Date.now = () => fixedNow + 5000;
+      expect(await auth.getSessionDetails(request("/api/auth/session", {
+        headers: { Cookie: `__Host-shtora.session=${thirdToken}` },
+      }))).toBeNull();
+      expect(sessions.size).toBe(0);
+    } finally {
+      Date.now = originalNow;
+    }
   });
 
   test("enforces allowed host before route handling", async () => {

@@ -243,9 +243,7 @@ export type BaseOidcPresetOptions<User extends AuthUser, Claims> = Omit<
   readonly scope?: string;
 };
 
-// ==========================================
 // Google OIDC Preset
-// ==========================================
 
 export interface GoogleIdTokenClaims {
   readonly sub: string;
@@ -279,9 +277,7 @@ export function createGoogleOidc<User extends AuthUser>(
   return createOidc(googleOidcConfig(options));
 }
 
-// ==========================================
 // Microsoft Entra ID (Azure AD) OIDC Preset
-// ==========================================
 
 export interface MicrosoftIdTokenClaims {
   readonly sub: string;
@@ -324,9 +320,7 @@ export function createMicrosoftOidc<User extends AuthUser>(
   return createOidc(microsoftOidcConfig(options));
 }
 
-// ==========================================
 // Apple OIDC Preset
-// ==========================================
 
 export interface AppleIdTokenClaims {
   readonly sub: string;
@@ -355,9 +349,7 @@ export function createAppleOidc<User extends AuthUser>(
   return createOidc(appleOidcConfig(options));
 }
 
-// ==========================================
 // GitLab OIDC Preset
-// ==========================================
 
 export interface GitLabIdTokenClaims {
   readonly sub: string;
@@ -396,9 +388,7 @@ export function createGitLabOidc<User extends AuthUser>(
   return createOidc(gitlabOidcConfig(options));
 }
 
-// ==========================================
 // Twitch OIDC Preset
-// ==========================================
 
 export interface TwitchIdTokenClaims {
   readonly sub: string;
@@ -429,9 +419,7 @@ export function createTwitchOidc<User extends AuthUser>(
   return createOidc(twitchOidcConfig(options));
 }
 
-// ==========================================
 // Slack OIDC Preset
-// ==========================================
 
 export interface SlackIdTokenClaims {
   readonly sub: string;

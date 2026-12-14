@@ -11,7 +11,7 @@ import {
   type TotpStore,
   type UserStore,
 } from "../src/index.js";
-import { base32Decode, verifyTotp } from "../src/totp.js";
+import { base32Decode, createRecoveryCodes, verifyTotp } from "../src/totp.js";
 
 interface TestUser extends AuthUser {
   readonly passwordHash?: string;
@@ -19,6 +19,7 @@ interface TestUser extends AuthUser {
 
 const origin = "https://app.example.test";
 const password = "Valid-password-123";
+const fixedNowMs = 1_700_000_000_000;
 
 async function hotpSha1(secretBase32: string, counter: number, digits: number): Promise<string> {
   const counterBytes = new Uint8Array(8);
@@ -45,6 +46,30 @@ async function currentTotpCode(secretBase32: string, periodSeconds: number, digi
   return hotpSha1(secretBase32, step, digits);
 }
 
+async function invalidTotpCode(secretBase32: string): Promise<string> {
+  const currentStep = Math.floor(fixedNowMs / 30_000);
+  const validCodes = new Set([
+    await hotpSha1(secretBase32, currentStep - 1, 6),
+    await hotpSha1(secretBase32, currentStep, 6),
+    await hotpSha1(secretBase32, currentStep + 1, 6),
+  ]);
+  for (let candidate = 0; candidate < 1_000_000; candidate++) {
+    const code = String(candidate).padStart(6, "0");
+    if (!validCodes.has(code)) return code;
+  }
+  throw new Error("No invalid TOTP code found");
+}
+
+async function withFixedNow<T>(action: () => Promise<T>): Promise<T> {
+  const originalNow = Date.now;
+  Date.now = () => fixedNowMs;
+  try {
+    return await action();
+  } finally {
+    Date.now = originalNow;
+  }
+}
+
 async function sha256Hex(value: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -58,12 +83,13 @@ interface TotpFixture {
   registerAndLogin(): Promise<string>;
 }
 
-function setup(options: Partial<AuthOptions<TestUser>> = {}): TotpFixture {
+function setup(options: Partial<AuthOptions<TestUser>> & { requireFreshSessionSeconds?: number } = {}): TotpFixture {
   const byEmail = new Map<string, TestUser>();
   const byId = new Map<string, TestUser>();
   const sessions = new Map<string, StoredSession>();
   const totpRecords = new Map<string, TotpRecord>();
   const consumedRecovery = new Set<string>();
+  const consumedSteps = new Set<string>();
   const challengeTokens = new Map<string, { userId: string; expiresAtMs: number }>();
 
   const users: UserStore<TestUser> = {
@@ -113,6 +139,14 @@ function setup(options: Partial<AuthOptions<TestUser>> = {}): TotpFixture {
       totpRecords.set(userId, { ...record, recoveryCodeHashes: record.recoveryCodeHashes.filter((hash) => hash !== codeHash) });
       return true;
     },
+    async consumeAcceptedStep(userId, step) {
+      const key = `${userId}:step:${step}`;
+      const record = totpRecords.get(userId);
+      if (!record?.confirmed || consumedSteps.has(key)) return false;
+      consumedSteps.add(key);
+      totpRecords.set(userId, { ...record, lastAcceptedStep: step });
+      return true;
+    },
   };
   const challengeStore: AuthActionTokenStore = {
     async create({ userId, tokenHash, expiresAtMs }) {
@@ -134,7 +168,14 @@ function setup(options: Partial<AuthOptions<TestUser>> = {}): TotpFixture {
       },
     },
     sessions: sessionStore,
-    totp: { store: totpStore, challengeTokens: challengeStore, issuer: "Example App" },
+    totp: {
+      store: totpStore,
+      challengeTokens: challengeStore,
+      issuer: "Example App",
+      ...(options.requireFreshSessionSeconds === undefined
+        ? {}
+        : { requireFreshSessionSeconds: options.requireFreshSessionSeconds }),
+    },
     ...options,
   });
 
@@ -239,16 +280,18 @@ describe("TOTP two-factor authentication", () => {
   });
 
   test("confirm activates TOTP only with a valid current code", async () => {
-    const state = setup();
-    const cookie = await state.registerAndLogin();
-    const { secret } = await enrollTotp(state, cookie);
+    await withFixedNow(async () => {
+      const state = setup();
+      const cookie = await state.registerAndLogin();
+      const { secret } = await enrollTotp(state, cookie);
 
-    const wrong = await confirmTotp(state, cookie, "000000");
-    expect(wrong.status).toBe(400);
-    expect(state.totpRecords.get("user-1")!.confirmed).toBe(false);
+      const wrong = await confirmTotp(state, cookie, await invalidTotpCode(secret));
+      expect(wrong.status).toBe(400);
+      expect(state.totpRecords.get("user-1")!.confirmed).toBe(false);
 
-    expect((await confirmTotp(state, cookie, await currentTotpCode(secret, 30, 6))).status).toBe(204);
-    expect(state.totpRecords.get("user-1")!.confirmed).toBe(true);
+      expect((await confirmTotp(state, cookie, await currentTotpCode(secret, 30, 6))).status).toBe(204);
+      expect(state.totpRecords.get("user-1")!.confirmed).toBe(true);
+    });
   });
 
   test("enroll rejects an already confirmed enrollment", async () => {
@@ -296,25 +339,201 @@ describe("TOTP two-factor authentication", () => {
     expect(state.challengeTokens.size).toBe(0);
   });
 
-  test("verify rejects a bad code without allowing challenge reuse", async () => {
+  test("verify rechecks IP policy after the password challenge", async () => {
+    let clientIp = "203.0.113.7";
+    const state = setup({
+      resolveClientIp: () => clientIp,
+      ipPolicy: { async allow({ value }) { return value === "203.0.113.7"; } },
+    });
+    const cookie = await state.registerAndLogin();
+    const { secret } = await enrollTotp(state, cookie);
+    await activateTotp(state, cookie, secret);
+    state.sessions.clear();
+    const { challengeToken } = await loginChallenge(state);
+    clientIp = "203.0.113.8";
+
+    const denied = await state.auth.handle(request("/api/auth/totp/verify", {
+      method: "POST",
+      body: JSON.stringify({ challengeToken, code: await currentTotpCode(secret, 30, 6) }),
+    }));
+
+    expect(denied.status).toBe(401);
+    expect(state.sessions.size).toBe(0);
+    expect(state.challengeTokens.size).toBe(0);
+  });
+
+  test("verify rechecks email policy after the password challenge", async () => {
+    let emailAllowed = true;
+    const state = setup({
+      emailPolicy: { async allow() { return emailAllowed; } },
+    });
+    const cookie = await state.registerAndLogin();
+    const { secret } = await enrollTotp(state, cookie);
+    await activateTotp(state, cookie, secret);
+    state.sessions.clear();
+    const { challengeToken } = await loginChallenge(state);
+    emailAllowed = false;
+
+    const denied = await state.auth.handle(request("/api/auth/totp/verify", {
+      method: "POST",
+      body: JSON.stringify({ challengeToken, code: await currentTotpCode(secret, 30, 6) }),
+    }));
+
+    expect(denied.status).toBe(401);
+    expect(state.sessions.size).toBe(0);
+    expect(state.challengeTokens.size).toBe(0);
+  });
+
+  test("verify accepts a grouped authenticator code", async () => {
     const state = setup();
     const cookie = await state.registerAndLogin();
     const { secret } = await enrollTotp(state, cookie);
     await activateTotp(state, cookie, secret);
     const { challengeToken } = await loginChallenge(state);
+    const code = await currentTotpCode(secret, 30, 6);
+    const groupedCode = `${code.slice(0, 3)} ${code.slice(3)}`;
 
-    const wrong = await state.auth.handle(request("/api/auth/totp/verify", {
+    const verified = await state.auth.handle(request("/api/auth/totp/verify", {
       method: "POST",
-      body: JSON.stringify({ challengeToken, code: "000000" }),
+      body: JSON.stringify({ challengeToken, code: groupedCode }),
     }));
-    expect(wrong.status).toBe(401);
 
-    const reused = await state.auth.handle(request("/api/auth/totp/verify", {
+    expect(verified.status).toBe(200);
+    expect(state.challengeTokens.size).toBe(0);
+  });
+
+  test("verify rejects a bad code without allowing challenge reuse", async () => {
+    await withFixedNow(async () => {
+      const state = setup();
+      const cookie = await state.registerAndLogin();
+      const { secret } = await enrollTotp(state, cookie);
+      await activateTotp(state, cookie, secret);
+      const { challengeToken } = await loginChallenge(state);
+      const code = await invalidTotpCode(secret);
+
+      const wrong = await state.auth.handle(request("/api/auth/totp/verify", {
+        method: "POST",
+        body: JSON.stringify({ challengeToken, code }),
+      }));
+      expect(wrong.status).toBe(401);
+
+      const reused = await state.auth.handle(request("/api/auth/totp/verify", {
+        method: "POST",
+        body: JSON.stringify({ challengeToken, code }),
+      }));
+      expect(reused.status).toBe(400);
+      expect(await reused.json()).toEqual({ error: "invalid_token" });
+    });
+  });
+
+  test("verify rejects a code already accepted for a later challenge", async () => {
+    await withFixedNow(async () => {
+      const state = setup();
+      const cookie = await state.registerAndLogin();
+      const { secret } = await enrollTotp(state, cookie);
+      await activateTotp(state, cookie, secret);
+      const first = await loginChallenge(state);
+      const code = await currentTotpCode(secret, 30, 6);
+
+      expect((await state.auth.handle(request("/api/auth/totp/verify", {
+        method: "POST",
+        body: JSON.stringify({ challengeToken: first.challengeToken, code }),
+      }))).status).toBe(200);
+
+      const replay = await loginChallenge(state);
+      const sessionsBeforeReplay = state.sessions.size;
+      const replayed = await state.auth.handle(request("/api/auth/totp/verify", {
+        method: "POST",
+        body: JSON.stringify({ challengeToken: replay.challengeToken, code }),
+      }));
+
+      expect(replayed.status).toBe(401);
+      expect(state.sessions.size).toBe(sessionsBeforeReplay);
+    });
+  });
+
+  test("verify accepts a newer time step after the first acceptance", async () => {
+    await withFixedNow(async () => {
+      const state = setup();
+      const cookie = await state.registerAndLogin();
+      const { secret } = await enrollTotp(state, cookie);
+      await activateTotp(state, cookie, secret);
+      const first = await loginChallenge(state);
+      const code = await currentTotpCode(secret, 30, 6);
+      await state.auth.handle(request("/api/auth/totp/verify", {
+        method: "POST",
+        body: JSON.stringify({ challengeToken: first.challengeToken, code }),
+      }));
+
+      Date.now = () => fixedNowMs + 30_000;
+      const second = await loginChallenge(state);
+      const advanced = await state.auth.handle(request("/api/auth/totp/verify", {
+        method: "POST",
+        body: JSON.stringify({ challengeToken: second.challengeToken, code: await currentTotpCode(secret, 30, 6) }),
+      }));
+
+      expect(advanced.status).toBe(200);
+    });
+  });
+
+  test("verify preserves the challenge when rate limited", async () => {
+    let allowed = true;
+    const state = setup({
+      resolveClientIp: () => "192.0.2.1",
+      rateLimiter: { async check() { return { allowed, retryAfterSeconds: 30 }; } },
+    });
+    const cookie = await state.registerAndLogin();
+    const { secret } = await enrollTotp(state, cookie);
+    await activateTotp(state, cookie, secret);
+    const code = await currentTotpCode(secret, 30, 6);
+    const { challengeToken } = await loginChallenge(state);
+
+    allowed = false;
+    const denied = await state.auth.handle(request("/api/auth/totp/verify", {
       method: "POST",
-      body: JSON.stringify({ challengeToken, code: "000000" }),
+      body: JSON.stringify({ challengeToken, code }),
     }));
-    expect(reused.status).toBe(400);
-    expect(await reused.json()).toEqual({ error: "invalid_token" });
+
+    expect(denied.status).toBe(429);
+    expect(denied.headers.get("retry-after")).toBe("30");
+    // The challenge must survive throttling and still verify once the limit lifts.
+    expect(state.challengeTokens.size).toBe(1);
+
+    allowed = true;
+    const verified = await state.auth.handle(request("/api/auth/totp/verify", {
+      method: "POST",
+      body: JSON.stringify({ challengeToken, code }),
+    }));
+    expect(verified.status).toBe(200);
+    expect(state.challengeTokens.size).toBe(0);
+  });
+
+  test("confirm and disable respect the configured rate limiter", async () => {
+    let allowed = true;
+    const state = setup({
+      resolveClientIp: () => "192.0.2.2",
+      rateLimiter: { async check() { return { allowed, retryAfterSeconds: 45 }; } },
+    });
+    const cookie = await state.registerAndLogin();
+    const { secret } = await enrollTotp(state, cookie);
+
+    allowed = false;
+    const limitedConfirm = await confirmTotp(state, cookie, await currentTotpCode(secret, 30, 6));
+    expect(limitedConfirm.status).toBe(429);
+    expect(limitedConfirm.headers.get("retry-after")).toBe("45");
+    expect(state.totpRecords.get("user-1")!.confirmed).toBe(false);
+
+    const limitedDisable = await state.auth.handle(request("/api/auth/totp/disable", {
+      method: "POST",
+      headers: { Cookie: `__Host-shtora.session=${cookie}` },
+      body: JSON.stringify({ code: await currentTotpCode(secret, 30, 6) }),
+    }));
+    expect(limitedDisable.status).toBe(429);
+    expect(state.totpRecords.get("user-1")).toBeDefined();
+
+    allowed = true;
+    expect((await confirmTotp(state, cookie, await currentTotpCode(secret, 30, 6))).status).toBe(204);
+    expect(state.totpRecords.get("user-1")!.confirmed).toBe(true);
   });
 
   test("verify accepts an unused recovery code and consumes it", async () => {
@@ -369,15 +588,40 @@ describe("TOTP two-factor authentication", () => {
     }
   });
 
+  test("requireFreshSessionSeconds gates enroll and confirm on session age", async () => {
+    const state = setup({ requireFreshSessionSeconds: 60 });
+    const cookie = await state.registerAndLogin();
+    const { secret } = await enrollTotp(state, cookie);
+    const hash = await sha256Hex(cookie);
+    state.sessions.set(hash, { ...state.sessions.get(hash)!, createdAtMs: Date.now() - 3_600_000 });
+    const confirm = await confirmTotp(state, cookie, await currentTotpCode(secret, 30, 6));
+    expect(confirm.status).toBe(401);
+    const enroll = await state.auth.handle(request("/api/auth/totp/enroll", {
+      method: "POST",
+      headers: { Cookie: `__Host-shtora.session=${cookie}` },
+    }));
+    expect(enroll.status).toBe(401);
+  });
+
   test("createAuth rejects invalid TOTP configuration", () => {
-    const store: TotpStore = { async get() { return null; }, async set() {}, async delete() {}, async consumeRecoveryCode() { return false; } };
+    const store: TotpStore = { async get() { return null; }, async set() {}, async delete() {}, async consumeRecoveryCode() { return false; }, async consumeAcceptedStep() { return true; } };
     const challengeTokens: AuthActionTokenStore = { async create() {}, async consume() { return null; }, async deleteExpired() {} };
     const base = { store, challengeTokens };
     expect(() => setup({ totp: { ...base, issuer: "" } })).toThrow("totp.issuer must be a non-empty string");
     expect(() => setup({ totp: { ...base, issuer: "App", digits: 7 as unknown as 6 } })).toThrow("totp.digits must be 6 or 8");
-    expect(() => setup({ totp: { ...base, issuer: "App", periodSeconds: 0 } })).toThrow("totp.periodSeconds must be a positive integer");
+    expect(() => setup({ totp: { ...base, issuer: "App", periodSeconds: 0 } })).toThrow("totp.periodSeconds must be a positive safe integer");
+    expect(() => setup({ totp: { ...base, issuer: "App", periodSeconds: Number.MAX_VALUE } })).toThrow(
+      "totp.periodSeconds must be a positive safe integer",
+    );
     expect(() => setup({ totp: { ...base, issuer: "App", skew: 11 } })).toThrow("totp.skew must be an integer between 0 and 10");
     expect(() => setup({ totp: { ...base, issuer: "App", recoveryCodeCount: 0 } })).toThrow("totp.recoveryCodeCount must be an integer between 1 and 100");
+    expect(() => setup({ totp: { ...base, issuer: "App", requireFreshSessionSeconds: 0 } })).toThrow(
+      "totp.requireFreshSessionSeconds must be a positive safe integer",
+    );
+    const missingReplayGuard = { ...store, consumeAcceptedStep: undefined };
+    expect(() => setup({ totp: { store: missingReplayGuard as unknown as TotpStore, challengeTokens, issuer: "App" } })).toThrow(
+      "totp.store.consumeAcceptedStep is required to reject replayed codes",
+    );
   });
 });
 
@@ -391,17 +635,38 @@ describe("TOTP primitives", () => {
       skew: 0,
       nowMs: 0,
     });
-    expect(valid).toBe(true);
+    expect(valid).toEqual({ step: 0 });
   });
 
   test("verifyTotp accepts the previous step within skew and rejects malformed tokens", async () => {
     const secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
     const stepZero = await hotpSha1(secret, 0, 6);
     const withSkew = await verifyTotp({ secret, token: stepZero, digits: 6, periodSeconds: 30, skew: 1, nowMs: 31_000 });
-    expect(withSkew).toBe(true);
+    expect(withSkew).toEqual({ step: 0 });
     const withoutSkew = await verifyTotp({ secret, token: stepZero, digits: 6, periodSeconds: 30, skew: 0, nowMs: 31_000 });
-    expect(withoutSkew).toBe(false);
+    expect(withoutSkew).toBeNull();
     const malformed = await verifyTotp({ secret, token: "abc", digits: 6, periodSeconds: 30, skew: 1, nowMs: 0 });
-    expect(malformed).toBe(false);
+    expect(malformed).toBeNull();
+  });
+
+  test("verifyTotp rejects invalid timing configuration", async () => {
+    const input = {
+      secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+      token: "755224",
+      digits: 6,
+      periodSeconds: 30,
+      skew: 0,
+      nowMs: 0,
+    };
+    expect(await verifyTotp({ ...input, skew: Number.POSITIVE_INFINITY })).toBeNull();
+    expect(await verifyTotp({ ...input, periodSeconds: Number.MAX_VALUE })).toBeNull();
+    expect(await verifyTotp({ ...input, nowMs: Number.NaN })).toBeNull();
+    expect(await verifyTotp({ ...input, token: null as unknown as string })).toBeNull();
+  });
+
+  test("createRecoveryCodes rejects counts outside the configured bounds", () => {
+    expect(() => createRecoveryCodes(0)).toThrow("count must be an integer between 1 and 100");
+    expect(() => createRecoveryCodes(Number.POSITIVE_INFINITY)).toThrow("count must be an integer between 1 and 100");
+    expect(() => createRecoveryCodes(101)).toThrow("count must be an integer between 1 and 100");
   });
 });

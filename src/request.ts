@@ -75,7 +75,7 @@ export function parseTotpVerifyRequest(value: unknown): { challengeToken: string
   if (!/^[0-9]{6,8}$/.test(normalized) && !/^[A-Z2-7]{10}$/.test(normalized)) {
     throw new RequestError(400, "invalid_request");
   }
-  return { challengeToken: parseActionToken(fields.challengeToken), code };
+  return { challengeToken: parseActionToken(fields.challengeToken), code: normalized };
 }
 
 export function parseOtpCode(value: unknown): string {

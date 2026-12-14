@@ -91,6 +91,30 @@ describe("optional protocol module boundaries", () => {
     expect(setup.entries.has("expired")).toBe(false);
   });
 
+  test("WebAuthn accepts only actual loopback HTTP origins", () => {
+    const { challenges, credentials } = webauthnSetup();
+    const options = {
+      rpName: "Example",
+      challenges,
+      credentials,
+      async resolveRegistrationUser() { return null; },
+      async resolveClientIp() { return "192.0.2.10"; },
+      rateLimiter: { async check() { return { allowed: true }; } },
+      auth: { async createSessionResponse() { return new Response(null, { status: 200 }); } },
+    };
+
+    expect(() => createWebAuthn({
+      ...options,
+      expectedOrigin: "http://127.example.test",
+      rpID: "127.example.test",
+    })).toThrow("expectedOrigin must be HTTPS");
+    expect(() => createWebAuthn({
+      ...options,
+      expectedOrigin: "http://127.0.0.1",
+      rpID: "127.0.0.1",
+    })).not.toThrow();
+  });
+
   test("WebAuthn rejects an RP ID unrelated to the configured origin", () => {
     const { challenges, credentials } = webauthnSetup();
     expect(() => createWebAuthn({
@@ -450,4 +474,96 @@ describe("optional protocol module boundaries", () => {
     expect(await pendingVerify.json()).toEqual({ verified: true });
     expect(createdUserIds).toEqual(["pending_1"]);
   });
+  test("WebAuthn authentication verify consumes challenge, updates counter, and creates session", async () => {
+    mock.module("@simplewebauthn/server", () => ({
+      async generateRegistrationOptions() {
+        return { challenge: "reg-challenge" };
+      },
+      async generateAuthenticationOptions() {
+        return { challenge: "auth-challenge", rpId: "example.test", timeout: 60000, userVerification: "required" };
+      },
+      async verifyRegistrationResponse() {
+        return { verified: false };
+      },
+      async verifyAuthenticationResponse(input: { credential: { id: string } }) {
+        return {
+          verified: true,
+          credentialID: input.credential.id,
+          authenticationInfo: { newCounter: 5 },
+        };
+      },
+    }));
+    const entries = new Map<string, { purpose: "registration" | "authentication"; userId: string | null; value: string; expiresAtMs: number }>();
+    const challenges: WebAuthnChallengeStore = {
+      async create(challenge) { entries.set(challenge.id, challenge); },
+      async consume({ id, purpose, userId, nowMs }) {
+        const entry = entries.get(id);
+        if (!entry || entry.purpose !== purpose || entry.userId !== userId || entry.expiresAtMs <= nowMs) return null;
+        entries.delete(id);
+        return { value: entry.value };
+      },
+      async deleteExpired() {},
+    };
+    const counterCalls: Array<{ id: string; expectedCounter: number; newCounter: number }> = [];
+    const credentials: WebAuthnCredentialStore = {
+      async listByUserId() { return []; },
+      async findById(id: string) {
+        return id === "cred-1"
+          ? { userId: "user-1", credential: { id: "cred-1", publicKey: new Uint8Array([1, 2, 3]), counter: 0 } }
+          : null;
+      },
+      async create() { return false; },
+      async updateCounter(input) {
+        counterCalls.push(input);
+        return input.expectedCounter === 0;
+      },
+    };
+    const sessionUserIds: string[] = [];
+    const handler = createWebAuthn({
+      expectedOrigin: webauthnOrigin,
+      rpID: "example.test",
+      rpName: "Example",
+      challenges,
+      credentials,
+      async resolveRegistrationUser() { return null; },
+      async resolveClientIp() { return "192.0.2.10"; },
+      rateLimiter: { async check() { return { allowed: true }; } },
+      auth: {
+        async createSessionResponse(_request: Request, userId: string) {
+          sessionUserIds.push(userId);
+          return new Response(JSON.stringify({ userId }), { status: 200, headers: { "Content-Type": "application/json" } });
+        },
+      },
+    });
+
+    const optionsResponse = await handler.handle(new Request(`${webauthnOrigin}/webauthn/authentication/options`, {
+      method: "POST",
+      headers: { Origin: webauthnOrigin },
+    }));
+    const optionsBody = await optionsResponse.json() as { transactionId?: string };
+    expect(optionsResponse.status).toBe(200);
+    expect(typeof optionsBody.transactionId).toBe("string");
+
+    const verifyResponse = await handler.handle(new Request(`${webauthnOrigin}/webauthn/authentication/verify`, {
+      method: "POST",
+      headers: { Origin: webauthnOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        transactionId: optionsBody.transactionId,
+        response: {
+          id: "cred-1",
+          rawId: "Y3JlZC0x",
+          type: "public-key",
+          clientDataJSON: "Y2xpZW50RGF0YQ",
+          authenticatorData: "YXV0aERhdGE",
+          signature: "c2ln",
+        },
+      }),
+    }));
+    expect(verifyResponse.status).toBe(200);
+    expect(await verifyResponse.json()).toEqual({ userId: "user-1" });
+    expect(counterCalls).toEqual([{ id: "cred-1", expectedCounter: 0, newCounter: 5 }]);
+    expect(sessionUserIds).toEqual(["user-1"]);
+    expect(entries.size).toBe(0);
+  });
+
 });

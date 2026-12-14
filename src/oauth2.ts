@@ -8,9 +8,11 @@ export interface OAuth2Transaction {
 
 export interface OAuth2TransactionStore extends ExpiredRecordStore {
   create(transaction: OAuth2Transaction): Promise<void>;
+  /** Consume a matching unexpired state atomically; cleanup must delete at most the requested limit. */
   consume(input: { state: string; nowMs: number }): Promise<OAuth2Transaction | null>;
 }
 
+/** Provider tokens passed to resolveUser; access and refresh tokens must not be logged. */
 export interface OAuth2Tokens {
   readonly accessToken: string;
   readonly tokenType?: string;
@@ -18,6 +20,7 @@ export interface OAuth2Tokens {
   readonly refreshToken?: string;
   readonly scope?: string;
   readonly idToken?: string;
+  /** Complete token response, which may contain credentials not represented by the typed fields. */
   readonly raw: Record<string, unknown>;
 }
 
@@ -43,6 +46,7 @@ export interface OAuth2Config<User extends AuthUser, Profile = Record<string, un
   readonly rateLimiter: AuthRequestRateLimiter;
   readonly scope?: string;
   readonly transactionTtlSeconds?: number;
+  /** Optional provider-specific loader; custom fetches must enforce their own redirect policy. */
   readonly fetchProfile?: (tokens: OAuth2Tokens) => Promise<Profile>;
   readonly onError?: (input: { operation: "start" | "callback" | "cleanup"; error: unknown }) => void | Promise<void>;
 }
@@ -79,6 +83,12 @@ export function createOAuth2<User extends AuthUser, Profile = Record<string, unk
 
   if (authUrl.protocol !== "https:" || tokenUrl.protocol !== "https:" || callbackUrl.protocol !== "https:") {
     throw new TypeError("OAuth2 authorization, token, and callback URLs must all use HTTPS");
+  }
+  if (options.userInfoUrl) {
+    const userInfoUrl = new URL(options.userInfoUrl);
+    if (userInfoUrl.protocol !== "https:" || userInfoUrl.username || userInfoUrl.password) {
+      throw new TypeError("userInfoUrl must use HTTPS and must not contain credentials");
+    }
   }
   if (!options.successPath.startsWith("/") || options.successPath.startsWith("//") || /[?#\\]/.test(options.successPath)) {
     throw new TypeError("successPath must be a fixed absolute same-origin path");
@@ -189,6 +199,7 @@ export function createOAuth2<User extends AuthUser, Profile = Record<string, unk
 
     const res = await fetch(options.tokenUrl, {
       method: "POST",
+      redirect: "error",
       headers: {
         "Content-Type": "application/x-www-form-urlencoded",
         Accept: "application/json",
@@ -228,6 +239,7 @@ export function createOAuth2<User extends AuthUser, Profile = Record<string, unk
       return tokens.raw as unknown as Profile;
     }
     const res = await fetch(options.userInfoUrl, {
+      redirect: "error",
       headers: {
         Authorization: `Bearer ${tokens.accessToken}`,
         Accept: "application/json",
@@ -363,9 +375,7 @@ export type BaseOAuth2PresetOptions<User extends AuthUser, Profile> = Omit<
   readonly scope?: string;
 };
 
-// ==========================================
 // GitHub OAuth 2.0 Preset
-// ==========================================
 
 export interface GitHubUserEmail {
   readonly email: string;
@@ -403,7 +413,7 @@ export function githubOAuth2Config<User extends AuthUser>(
         "User-Agent": "shtora-auth",
       };
 
-      const userRes = await fetch("https://api.github.com/user", { headers });
+      const userRes = await fetch("https://api.github.com/user", { redirect: "error", headers });
       if (!userRes.ok) {
         throw new Error(`GitHub user API failed with status ${userRes.status}`);
       }
@@ -413,7 +423,7 @@ export function githubOAuth2Config<User extends AuthUser>(
       let resolvedEmail = profile.email;
       let emails: GitHubUserEmail[] | undefined;
       try {
-        const emailsRes = await fetch("https://api.github.com/user/emails", { headers });
+        const emailsRes = await fetch("https://api.github.com/user/emails", { redirect: "error", headers });
         if (emailsRes.ok) {
           emails = (await emailsRes.json()) as GitHubUserEmail[];
           const primaryVerified = emails.find((e) => e.primary && e.verified);
@@ -440,9 +450,7 @@ export function createGitHubOAuth2<User extends AuthUser>(
   return createOAuth2(githubOAuth2Config(options));
 }
 
-// ==========================================
 // Discord OAuth 2.0 Preset
-// ==========================================
 
 export interface DiscordProfile {
   readonly id: string;
@@ -479,9 +487,7 @@ export function createDiscordOAuth2<User extends AuthUser>(
   return createOAuth2(discordOAuth2Config(options));
 }
 
-// ==========================================
 // Spotify OAuth 2.0 Preset
-// ==========================================
 
 export interface SpotifyProfile {
   readonly id: string;

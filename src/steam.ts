@@ -1,4 +1,4 @@
-import type { AuthApi, AuthRequestRateLimiter, AuthUser } from "./types.js";
+import type { AuthApi, AuthRequestRateLimiter, AuthUser, ExpiredRecordStore } from "./types.js";
 
 export interface SteamPlayerSummary {
   readonly steamid: string;
@@ -27,6 +27,18 @@ export interface SteamProfile {
 
 export interface SteamHandler {
   (request: Request): Promise<Response>;
+  cleanupExpired(): Promise<void>;
+}
+
+export interface SteamTransaction {
+  readonly state: string;
+  readonly expiresAtMs: number;
+}
+
+/** Single-use Steam state. consume must atomically delete a matching unexpired transaction. */
+export interface SteamTransactionStore extends ExpiredRecordStore {
+  create(transaction: SteamTransaction): Promise<void>;
+  consume(input: { state: string; nowMs: number }): Promise<SteamTransaction | null>;
 }
 
 export interface SteamConfig<User extends AuthUser> {
@@ -42,8 +54,9 @@ export interface SteamConfig<User extends AuthUser> {
   readonly auth: Pick<AuthApi, "createSessionResponse">;
   readonly resolveClientIp: (request: Request) => string | null | Promise<string | null>;
   readonly rateLimiter: AuthRequestRateLimiter;
+  readonly transactions: SteamTransactionStore;
   readonly stateTtlSeconds?: number;
-  readonly onError?: (input: { operation: "start" | "callback"; error: unknown }) => void | Promise<void>;
+  readonly onError?: (input: { operation: "start" | "callback" | "cleanup"; error: unknown }) => void | Promise<void>;
 }
 
 const cookiePrefix = "__Host-shtora.steam-state-";
@@ -60,6 +73,13 @@ function randomBase64Url(byteCount: number): string {
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
+function steamNonceTimeMs(nonce: string): number | null {
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)/.exec(nonce);
+  if (!match?.[1]) return null;
+  const timeMs = Date.parse(match[1]);
+  return Number.isFinite(timeMs) ? timeMs : null;
+}
+
 /** Creates a Web-Request handler for Steam OpenID 2.0 authentication. */
 export function createSteamAuth<User extends AuthUser>(options: SteamConfig<User>): SteamHandler {
   const callbackUrl = new URL(options.callbackUrl);
@@ -74,6 +94,11 @@ export function createSteamAuth<User extends AuthUser>(options: SteamConfig<User
   const ttl = options.stateTtlSeconds ?? defaultTtlSeconds;
   if (!Number.isInteger(ttl) || ttl < 1 || ttl > 3600) {
     throw new RangeError("stateTtlSeconds must be between 1 and 3600");
+  }
+  if (typeof options.transactions?.create !== "function" ||
+      typeof options.transactions?.consume !== "function" ||
+      typeof options.transactions?.deleteExpired !== "function") {
+    throw new TypeError("transactions store with create, consume, and deleteExpired is required");
   }
 
   const cookie = (name: string, state: string, maxAge: number): string =>
@@ -122,7 +147,7 @@ export function createSteamAuth<User extends AuthUser>(options: SteamConfig<User
     return incoming;
   };
 
-  const report = async (operation: "start" | "callback", error: unknown) => {
+  const report = async (operation: "start" | "callback" | "cleanup", error: unknown) => {
     try {
       await options.onError?.({ operation, error });
     } catch {
@@ -175,6 +200,7 @@ export function createSteamAuth<User extends AuthUser>(options: SteamConfig<User
 
     const res = await fetch(steamOpenIdEndpoint, {
       method: "POST",
+      redirect: "error",
       headers: {
         "Content-Type": "application/x-www-form-urlencoded",
         "User-Agent": "shtora-auth",
@@ -184,7 +210,11 @@ export function createSteamAuth<User extends AuthUser>(options: SteamConfig<User
 
     if (!res.ok) return false;
     const text = await res.text();
-    return text.includes("is_valid:true");
+    const validityLines = text
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith("is_valid:"));
+    return validityLines.length === 1 && validityLines[0] === "is_valid:true";
   };
 
   const fetchPlayerSummary = async (steamId: string): Promise<SteamPlayerSummary | undefined> => {
@@ -192,6 +222,7 @@ export function createSteamAuth<User extends AuthUser>(options: SteamConfig<User
     try {
       const url = `https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v0002/?key=${encodeURIComponent(options.apiKey)}&steamids=${encodeURIComponent(steamId)}`;
       const res = await fetch(url, {
+        redirect: "error",
         headers: { Accept: "application/json", "User-Agent": "shtora-auth" },
       });
       if (!res.ok) return undefined;
@@ -202,7 +233,7 @@ export function createSteamAuth<User extends AuthUser>(options: SteamConfig<User
     }
   };
 
-  return async (request: Request): Promise<Response> => {
+  const handler = async (request: Request): Promise<Response> => {
     const current = new URL(request.url);
     if (request.method !== "GET") {
       return new Response("Method not allowed", {
@@ -219,6 +250,7 @@ export function createSteamAuth<User extends AuthUser>(options: SteamConfig<User
         const state = callbackRequest?.searchParams.get("state");
         const mode = callbackRequest?.searchParams.get("openid.mode");
         const claimedId = callbackRequest?.searchParams.get("openid.claimed_id");
+        const returnedTo = callbackRequest?.searchParams.get("openid.return_to");
 
         if (mode !== "id_res" || !claimedId) {
           return failure(headers);
@@ -233,13 +265,44 @@ export function createSteamAuth<User extends AuthUser>(options: SteamConfig<User
           return failure(headers);
         }
 
+        const expectedReturnTo = new URL(options.callbackUrl);
+        expectedReturnTo.searchParams.set("state", state);
+        // The signed return_to binds Steam's assertion to this browser's state and callback URL.
+        // Only trust it when the assertion signs it; see the openid.signed checks below.
+        if (returnedTo !== expectedReturnTo.href) return failure(headers);
+
         const steamIdMatch = /^https:\/\/steamcommunity\.com\/openid\/id\/(\d{17,25})$/.exec(claimedId);
         if (!steamIdMatch || !steamIdMatch[1]) {
           return failure(headers);
         }
         const steamId = steamIdMatch[1];
 
-        // Direct cryptographic validation with Steam endpoint
+        // OpenID 2.0 section 10.1: a consumer must only trust the fields the assertion
+        // signs. Require the identity fields this flow depends on to be covered, and
+        // require the claimed and asserted identifiers to match (section 11.4), so an
+        // unsigned substitution cannot ride along with a valid signature.
+        const signedFields = callbackRequest.searchParams.get("openid.signed");
+        if (!signedFields) return failure(headers);
+        const signed = new Set(signedFields.split(",").map((field) => field.trim()).filter((field) => field.length > 0));
+        if (!signed.has("claimed_id") || !signed.has("return_to") || !signed.has("response_nonce")) return failure(headers);
+        const identity = callbackRequest.searchParams.get("openid.identity");
+        if (identity === null || identity !== claimedId) return failure(headers);
+
+        // The nonce timestamp bounds how long a captured assertion stays usable;
+        // consuming the single-use transaction below rejects a replay even inside that window.
+        const nonce = callbackRequest.searchParams.get("openid.response_nonce");
+        const nonceTimeMs = nonce ? steamNonceTimeMs(nonce) : null;
+        const nowMs = Date.now();
+        if (nonceTimeMs === null || nowMs - nonceTimeMs > ttl * 1000 || nonceTimeMs - nowMs > 60_000) {
+          return failure(headers);
+        }
+
+        const transaction = await options.transactions.consume({ state, nowMs });
+        if (!transaction || transaction.state !== state || transaction.expiresAtMs <= nowMs) {
+          return failure(headers);
+        }
+
+        // Verify the signed assertion with Steam before resolving the account.
         const isValid = await verifyWithSteam(callbackRequest.searchParams);
         if (!isValid) {
           return failure(headers);
@@ -278,6 +341,7 @@ export function createSteamAuth<User extends AuthUser>(options: SteamConfig<User
       const state = randomBase64Url(32);
       const name = stateCookieName(state);
       if (!name) throw new TypeError("Steam state cannot be used as a cookie selector");
+      await options.transactions.create({ state, expiresAtMs: Date.now() + ttl * 1000 });
 
       const returnTo = new URL(options.callbackUrl);
       returnTo.searchParams.set("state", state);
@@ -304,4 +368,15 @@ export function createSteamAuth<User extends AuthUser>(options: SteamConfig<User
       return failure();
     }
   };
+
+  return Object.assign(handler, {
+    async cleanupExpired() {
+      try {
+        await options.transactions.deleteExpired({ nowMs: Date.now(), limit: 500 });
+      } catch (error) {
+        await report("cleanup", error);
+        throw error;
+      }
+    },
+  });
 }

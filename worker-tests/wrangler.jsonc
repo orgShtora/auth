@@ -1,0 +1,13 @@
+{
+  "name": "shtora-auth-adapter-tests",
+  "main": "./worker.ts",
+  "compatibility_date": "2026-12-11",
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "shtora-auth-adapter-tests",
+      "database_id": "00000000-0000-0000-0000-000000000001",
+      "migrations_dir": "../migrations/d1"
+    }
+  ]
+}

@@ -1,5 +1,6 @@
 const tokenPattern = /^[a-f0-9]{64}$/;
 
+/** Returns a valid 256-bit lowercase-hex Bearer token, or null for unsupported or malformed headers. */
 export function readBearerToken(authHeader: string | null): string | null {
   if (!authHeader || authHeader.length > 1024) return null;
   const separator = authHeader.indexOf(" ");
@@ -11,11 +12,13 @@ export function readBearerToken(authHeader: string | null): string | null {
   return token;
 }
 
+/** A parsed session credential and the transport that supplied it. */
 export interface RequestTokenResult {
   readonly token: string | null;
   readonly transport: "cookie" | "bearer" | null;
 }
 
+/** Prefer a valid Bearer token when enabled, then fall back to the configured session cookie. */
 export function extractSessionToken(
   request: Request,
   cookieName: string,
@@ -30,6 +33,7 @@ export function extractSessionToken(
   return { token: null, transport: null };
 }
 
+/** Returns one valid session-cookie token; duplicates, malformed values, and oversized headers are rejected. */
 export function readSessionToken(cookieHeader: string | null, cookieName: string): string | null {
   if (!cookieHeader || cookieHeader.length > 16_384) return null;
 

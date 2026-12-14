@@ -52,6 +52,13 @@ export interface CredentialVerifier<User extends AuthUser = AuthUser> {
     password: string;
     user: User | null;
   }): Promise<boolean>;
+  /**
+   * Report the generation of the user's stored credential, such as its password hash version.
+   * When implemented, login re-checks it after verification so a session issued against a
+   * pre-reset credential cannot survive a concurrent password reset. Transient state only;
+   * it is never persisted by this package.
+   */
+  credentialGeneration?(user: User): PromiseLike<unknown> | unknown;
 }
 
 export type AuthActionTokenPurpose = "email-verification" | "password-reset" | "magic-link" | "totp-challenge";
@@ -81,29 +88,37 @@ export interface PasswordResetOptions extends AuthActionTokenDelivery {
   setPassword(input: { userId: string; password: string }): Promise<void>;
 }
 
-/** id is random and non-secret; tokenHash is the cookie token digest. Timestamps are Unix epoch milliseconds. */
+/** `id` is random/non-secret; `tokenHash` is the cookie-token digest. Timestamps are Unix milliseconds. `createdAtMs` is immutable across token rotation. */
 export interface StoredSession {
   readonly id: string;
   readonly tokenHash: string;
   readonly userId: string;
   readonly createdAtMs: number;
   readonly expiresAtMs: number;
+  /** Latest token issue time; absent means the initial token was issued at `createdAtMs`. */
+  readonly tokenIssuedAtMs?: number;
 }
 
-/** secret is Base32 (RFC 4648); recoveryCodeHashes are SHA-256 hex digests of the raw codes. */
+/** secret is Base32 (RFC 4648); recoveryCodeHashes are SHA-256 hex digests of the raw codes. `lastAcceptedStep` is the newest RFC 6238 time step already granted a session, and is null until one is. */
 export interface TotpRecord {
   readonly secret: string;
   readonly confirmed: boolean;
   readonly recoveryCodeHashes: readonly string[];
+  readonly lastAcceptedStep?: number | null;
 }
 
-/** Stores must apply consumeRecoveryCode atomically so each code is usable once. */
+/** Stores must apply consumeRecoveryCode and consumeAcceptedStep atomically so each code and each time step is usable once. */
 export interface TotpStore {
   get(userId: string): Promise<TotpRecord | null>;
   set(userId: string, record: TotpRecord): Promise<void>;
   delete(userId: string): Promise<void>;
   /** Atomically remove one recovery code hash and report whether it existed. */
   consumeRecoveryCode(userId: string, codeHash: string): Promise<boolean>;
+  /**
+   * Accept `step` only when it is newer than the stored `lastAcceptedStep`, and record it atomically.
+   * Returns false for a missing, unconfirmed, stale, or concurrently consumed step.
+   */
+  consumeAcceptedStep(userId: string, step: number): Promise<boolean>;
 }
 
 export interface TotpOptions {
@@ -112,11 +127,16 @@ export interface TotpOptions {
   challengeTokens: AuthActionTokenStore;
   /** Label shown in authenticator apps, e.g. the product name. */
   issuer: string;
+  /** One-time code length. */
   digits?: 6 | 8;
+  /** Positive safe integer; defaults to 30 seconds. */
   periodSeconds?: number;
-  /** Allowed time-step drift on each side of the current step. */
+  /** Allowed time-step drift on each side of the current step, from 0 to 10. */
   skew?: number;
+  /** Number of one-time recovery codes, from 1 to 100. */
   recoveryCodeCount?: number;
+  /** When set, /totp/enroll, /totp/confirm, and /totp/disable require a session created within this many seconds (see isSessionFresh). Disabled by default. */
+  requireFreshSessionSeconds?: number;
 }
 
 export interface MagicLinkOptions {
@@ -151,13 +171,13 @@ export interface AuthOptions<User extends AuthUser = AuthUser> {
   magicLink?: MagicLinkOptions;
   /** Sliding inactivity window; requires sessions.refreshExpiry. Absolute lifetime stays sessionTtlSeconds. */
   sessionIdleSeconds?: number;
-  /** Issue a fresh session token once a session is older than this many seconds. */
+  /** Rotate tokens only on the session GET route; helper calls and other routes do not return replacements. */
   sessionRotationSeconds?: number;
   /** Return true to reject the password as compromised; runs on registration and password-reset confirmation. */
   passwordBlocklist?: (input: { password: string; request: Request }) => Promise<boolean>;
   /** Support Bearer token authentication via Authorization: Bearer <token>. Defaults to true. */
   allowBearer?: boolean;
-  /** Include sessionToken in successful JSON responses for login, magic-link and totp verify. Defaults to false. */
+  /** Include `sessionToken` in direct JSON session responses; redirect wrappers discard that body. Defaults to false. */
   exposeSessionToken?: boolean;
   maxRequestBytes?: number;
 }
@@ -171,10 +191,13 @@ export interface SessionStore extends ExpiredRecordStore {
   create(session: StoredSession): Promise<void>;
   findByTokenHash(tokenHash: string): Promise<StoredSession | null>;
   deleteByTokenHash(tokenHash: string): Promise<void>;
+  /** Sessions for the user, newest first (createdAtMs descending, then id descending). */
   listByUserId(userId: string): Promise<readonly StoredSession[]>;
   deleteByIdForUser(id: string, userId: string): Promise<void>;
   deleteByUserId(userId: string): Promise<void>;
-  /** Required for sessionIdleSeconds; persists a later expiry for the token's session. */
+  /** Atomically replace the matching unexpired session. `replacement` preserves `createdAtMs` and sets `tokenIssuedAtMs` to `nowMs`; return false if another operation consumed or removed the old token. */
+  rotate?(input: { currentTokenHash: string; replacement: StoredSession; nowMs: number }): Promise<boolean>;
+  /** Required for sessionIdleSeconds; persist max(current expiry, requested expiry), never an earlier expiry. */
   refreshExpiry?(input: { tokenHash: string; expiresAtMs: number }): Promise<void>;
 }
 
@@ -186,6 +209,7 @@ export type AuthRateLimitAction =
   | "magic-link"
   | "totp";
 
+/** Rate limiter for the core registration, login, verification, reset, and TOTP routes. */
 export interface AuthRateLimiter {
   check(input: {
     action: AuthRateLimitAction;
@@ -210,6 +234,7 @@ export type AuthRequestRateLimitAction =
   | "webauthn-authentication-options"
   | "webauthn-authentication-verify";
 
+/** Rate limiter shared by the OIDC, OAuth2, Steam, and WebAuthn request handlers. */
 export interface AuthRequestRateLimiter {
   check(input: {
     action: AuthRequestRateLimitAction;

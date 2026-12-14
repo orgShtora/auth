@@ -31,12 +31,14 @@ function createDummyStore(): { store: OAuth2TransactionStore; transactions: Map<
         if (item) transactions.delete(state);
         return item ?? null;
       },
-      async deleteExpired({ limit }) {
+      async deleteExpired({ nowMs, limit }) {
         let deleted = 0;
-        for (const [k] of transactions) {
+        for (const [state, transaction] of transactions) {
           if (deleted >= limit) break;
-          transactions.delete(k);
-          deleted++;
+          if (transaction.expiresAtMs <= nowMs) {
+            transactions.delete(state);
+            deleted++;
+          }
         }
       },
     },
@@ -95,6 +97,20 @@ describe("OAuth 2.0 configuration validation", () => {
         callbackUrl: "http://app.example.test/callback",
       }),
     ).toThrow("must all use HTTPS");
+
+    expect(() =>
+      createOAuth2({
+        ...validBase,
+        userInfoUrl: "http://auth.example.test/userinfo",
+      }),
+    ).toThrow("userInfoUrl must use HTTPS and must not contain credentials");
+
+    expect(() =>
+      createOAuth2({
+        ...validBase,
+        userInfoUrl: "https://user:password@auth.example.test/userinfo",
+      }),
+    ).toThrow("userInfoUrl must use HTTPS and must not contain credentials");
 
     expect(() =>
       createOAuth2({
@@ -306,8 +322,10 @@ describe("OAuth 2.0 flow execution", () => {
     const originalFetch = globalThis.fetch;
     let exchangedBody: string | undefined;
     let userInfoAuthHeader: string | undefined;
+    const redirectModes: Array<RequestRedirect | undefined> = [];
 
     globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      redirectModes.push(init?.redirect);
       const urlStr = url.toString();
       if (urlStr === "https://oauth.provider.test/token") {
         exchangedBody = init?.body?.toString();
@@ -390,6 +408,7 @@ describe("OAuth 2.0 flow execution", () => {
 
       // Verify userinfo request
       expect(userInfoAuthHeader).toBe("Bearer mock-access-token-xyz");
+      expect(redirectModes).toEqual(["error", "error"]);
 
       // Verify resolved user received correct data
       expect(capturedAccessToken).toBe("mock-access-token-xyz");
@@ -400,10 +419,11 @@ describe("OAuth 2.0 flow execution", () => {
     }
   });
 
-  test("cleanupExpired deletes expired transactions", async () => {
+  test("cleanupExpired preserves unexpired transactions", async () => {
     const { store, transactions } = createDummyStore();
-    transactions.set("s1", { state: "s1", codeVerifier: "v1", expiresAtMs: Date.now() - 1000 });
-    transactions.set("s2", { state: "s2", codeVerifier: "v2", expiresAtMs: Date.now() + 10000 });
+    const nowMs = Date.now();
+    transactions.set("s1", { state: "s1", codeVerifier: "v1", expiresAtMs: nowMs - 1000 });
+    transactions.set("s2", { state: "s2", codeVerifier: "v2", expiresAtMs: nowMs + 60_000 });
 
     const handler = createOAuth2<TestUser>({
       authorizationUrl: "https://oauth.provider.test/authorize",
@@ -420,6 +440,7 @@ describe("OAuth 2.0 flow execution", () => {
     });
 
     await handler.cleanupExpired();
-    expect(transactions.size).toBe(0);
+    expect(transactions.has("s1")).toBe(false);
+    expect(transactions.has("s2")).toBe(true);
   });
 });

@@ -1,25 +1,7 @@
 {
   "name": "@shtora/auth",
-  "description": "Framework-neutral auth handlers and session management for Next.js, with optional OIDC, OAuth2, Steam, and WebAuthn adapters.",
-  "keywords": [
-    "authentication",
-    "auth",
-    "nextjs",
-    "next.js",
-    "session-management",
-    "sessions",
-    "typescript",
-    "edge-runtime",
-    "oidc",
-    "openid-connect",
-    "oauth2",
-    "steam",
-    "webauthn",
-    "passkeys",
-    "email-verification",
-    "password-reset"
-  ],
-  "version": "0.1.2",
+  "version": "0.2.0",
+  "description": "Framework-neutral authentication and session handlers for Fetch runtimes, with TOTP, magic-link, OIDC, OAuth2, Steam, WebAuthn, D1, and PostgreSQL support.",
   "license": "MIT",
   "type": "module",
   "main": "./dist/index.js",
@@ -44,45 +26,98 @@
     "./webauthn": {
       "types": "./dist/webauthn.d.ts",
       "import": "./dist/webauthn.js"
+    },
+    "./d1": {
+      "types": "./dist/d1.d.ts",
+      "import": "./dist/d1.js"
+    },
+    "./postgres": {
+      "types": "./dist/postgres.d.ts",
+      "import": "./dist/postgres.js"
     }
   },
+  "keywords": [
+    "authentication",
+    "auth",
+    "nextjs",
+    "next.js",
+    "session-management",
+    "sessions",
+    "typescript",
+    "edge-runtime",
+    "cloudflare-workers",
+    "d1",
+    "postgresql",
+    "hyperdrive",
+    "oidc",
+    "openid-connect",
+    "oauth2",
+    "steam",
+    "webauthn",
+    "passkeys",
+    "email-verification",
+    "password-reset"
+  ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/orgShtora-1/auth.git"
+    "url": "git+https://github.com/orgShtora/auth.git"
   },
-  "homepage": "https://github.com/orgShtora-1/auth#readme",
+  "homepage": "https://github.com/orgShtora/auth#readme",
   "bugs": {
-    "url": "https://github.com/orgShtora-1/auth/issues"
+    "url": "https://github.com/orgShtora/auth/issues"
   },
   "publishConfig": {
     "access": "public"
   },
+  "engines": {
+    "node": ">=24"
+  },
   "peerDependencies": {
+    "@cloudflare/workers-types": ">=5.20261209.1 <6",
     "@simplewebauthn/server": ">=14.0.3 <15",
-    "openid-client": ">=6 <7"
+    "openid-client": ">=6 <7",
+    "pg": ">=8.23.1 <9"
   },
   "peerDependenciesMeta": {
+    "@cloudflare/workers-types": {
+      "optional": true
+    },
     "@simplewebauthn/server": {
       "optional": true
     },
     "openid-client": {
       "optional": true
+    },
+    "pg": {
+      "optional": true
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "migrations"
   ],
   "sideEffects": false,
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "prepack": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
-    "test": "bun test"
+    "typecheck:workers": "tsc --noEmit -p tsconfig.workers.json",
+    "typecheck:consumer": "tsc --noEmit -p tsconfig.consumer.json",
+    "test": "bun test tests/*.test.ts",
+    "test:coverage": "bun test --coverage tests/*.test.ts",
+    "test:postgres": "bun test integration/postgres",
+    "test:workers": "vitest run --config vitest.config.ts"
   },
   "devDependencies": {
-    "@simplewebauthn/server": "^14.0.3",
-    "@types/bun": "latest",
-    "openid-client": "^6.8.1",
-    "typescript": "^7.0.2"
+    "@cloudflare/vitest-plugin": "1.11.3",
+    "@cloudflare/workers-types": "5.20261209.1",
+    "@simplewebauthn/server": "14.0.3",
+    "@types/bun": "1.4.4",
+    "@types/node": "^24",
+    "@types/pg": "8.23.1",
+    "openid-client": "6.0.0",
+    "pg": "8.23.1",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
   }
 }

@@ -1,20 +1,24 @@
 /// <reference types="@cloudflare/workers-types" />
 
 import { createAuth } from "../../../src/auth.js";
-import { createD1Stores } from "../../../src/d1.js";
+import { cleanupD1RateLimits, createD1RateLimiter, createD1RequestRateLimiter, createD1Stores } from "../../../src/d1.js";
 import { createPostgresStores } from "../../../src/postgres.js";
 import { createSteamAuth } from "../../../src/steam.js";
 import { createWebAuthn } from "../../../src/webauthn.js";
 import type { AuthUser, UserStore } from "../../../src/types.js";
 import { Client } from "pg";
 
-// Demo app-owned user store. Replace with your database; hash passwords with a
-// suitable KDF (argon2/bcrypt/scrypt) in production — SHA-256 here is demo-only.
+// Demo app-owned user store. Replace with your database.
+//
+// SECURITY WARNING: insecureDemoHash below is a bare SHA-256 digest, kept only
+// so this demo compiles without native dependencies. It is NOT a password KDF.
+// Deploying it would let attackers verify guesses at GPU speed — use a real
+// password KDF (argon2id/bcrypt/scrypt) in production.
 interface DemoUser extends AuthUser { passwordHash: string; verified: boolean }
 const usersByEmail = new Map<string, DemoUser>();
 const usersById = new Map<string, DemoUser>();
 const usersBySteam = new Map<string, DemoUser>();
-async function hashPassword(password: string): Promise<string> {
+async function insecureDemoHash(password: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(password));
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
@@ -24,7 +28,7 @@ const users: UserStore<DemoUser> = {
   async findById(id) { return usersById.get(id) ?? null; },
   async create({ email, password }) {
     if (!email || usersByEmail.has(email)) return { created: false };
-    const user: DemoUser = { id: crypto.randomUUID(), email, passwordHash: await hashPassword(password), verified: false };
+    const user: DemoUser = { id: crypto.randomUUID(), email, passwordHash: await insecureDemoHash(password), verified: false };
     usersByEmail.set(email, user); usersById.set(user.id, user);
     return { created: true, user };
   },
@@ -40,13 +44,18 @@ export default {
     try {
       const stores = client ? createPostgresStores(client) : createD1Stores(env.DB);
       const resolveClientIp = () => request.headers.get("cf-connecting-ip");
-      const rateLimiter = { async check() { return { allowed: true }; } }; // swap for a shared persistent limiter
+      // Persistent fixed-window limiters backed by D1 (migrations/d1/0002_auth_rate_limits.sql).
+      const rateLimiter = createD1RateLimiter(env.DB, {
+        identifier: { limit: 5, windowSeconds: 300 },
+        ip: { limit: 20, windowSeconds: 300 },
+      });
+      const requestRateLimiter = createD1RequestRateLimiter(env.DB, { limit: 30, windowSeconds: 300 });
       const auth = createAuth({
         identity: { registration: "either", login: "either" },
         users,
         credentials: {
           async verify({ user, password }) {
-            return user !== null && user.passwordHash === await hashPassword(password);
+            return user !== null && user.passwordHash === await insecureDemoHash(password);
           },
         },
         sessions: stores.sessions,
@@ -55,7 +64,7 @@ export default {
         allowedHosts: [new URL(request.url).host],
         passwordReset: {
           tokens: stores.actionTokens,
-          async setPassword({ userId, password }) { const u = usersById.get(userId); if (u) u.passwordHash = await hashPassword(password); },
+          async setPassword({ userId, password }) { const u = usersById.get(userId); if (u) u.passwordHash = await insecureDemoHash(password); },
           async send() { /* enqueue email delivery in your app */ },
         },
         magicLink: {
@@ -68,7 +77,7 @@ export default {
         callbackUrl: new URL("/api/auth/steam/callback", request.url).href,
         successPath: "/profile",
         transactions: stores.steamTransactions,
-        auth, rateLimiter, resolveClientIp,
+        auth, rateLimiter: requestRateLimiter, resolveClientIp,
         async resolveUser({ steamId }) {
           let user = usersBySteam.get(steamId);
           if (!user) {
@@ -84,7 +93,7 @@ export default {
         rpName: "Example App",
         challenges: stores.webauthnChallenges,
         credentials: stores.webauthnCredentials,
-        auth, rateLimiter, resolveClientIp,
+        auth, rateLimiter: requestRateLimiter, resolveClientIp,
         async resolveRegistrationUser(req) {
           const user = await auth.getSession(req);
           return user ? { id: user.id, name: user.email ?? user.id, displayName: user.email ?? user.id } : null;
@@ -104,5 +113,6 @@ export default {
     await stores.sessions.deleteExpired({ nowMs: Date.now(), limit: 500 });
     await stores.actionTokens.deleteExpired({ nowMs: Date.now(), limit: 500 });
     await stores.steamTransactions.deleteExpired({ nowMs: Date.now(), limit: 500 });
+    await cleanupD1RateLimits(env.DB, { nowMs: Date.now(), maxWindowSeconds: 300 });
   },
 };

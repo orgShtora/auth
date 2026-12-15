@@ -164,6 +164,10 @@ export interface AuthOptions<User extends AuthUser = AuthUser> {
   /** Observe registration and password-login outcomes without receiving credentials or raw identifiers. */
   onAuthEvent?: (event: AuthEvent) => void | Promise<void>;
   requireOrigin?: boolean;
+  /** Require a same-origin Origin header even for valid Bearer-authenticated requests. Defaults to false. */
+  requireOriginForBearer?: boolean;
+  /** Extra routes handled after the built-in ones; keyed by `METHOD /route` relative to basePath. */
+  extraRoutes?: Record<string, (request: Request) => Promise<Response>>;
   basePath?: string;
   cookieName?: string;
   sessionTtlSeconds?: number;
@@ -250,11 +254,7 @@ export interface AccessPolicy {
 }
 
 
-export interface AuthenticatedUser {
-  readonly id: string;
-  readonly email?: string;
-  readonly username?: string;
-}
+export type AuthenticatedUser = AuthUser;
 export interface AuthenticatedSession {
   readonly user: AuthenticatedUser;
   readonly createdAtMs: number;

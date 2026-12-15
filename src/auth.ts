@@ -71,10 +71,19 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
   const maxRequestBytes = options.maxRequestBytes ?? defaultMaxRequestBytes;
   const requireOrigin = options.requireOrigin ?? true;
   const allowBearer = options.allowBearer ?? true;
+  const requireOriginForBearer = options.requireOriginForBearer ?? false;
   const exposeSessionToken = options.exposeSessionToken ?? false;
   const allowedHosts = normalizeAllowedHosts(options.allowedHosts);
   if (typeof allowBearer !== "boolean") throw new TypeError("allowBearer must be a boolean");
+  if (typeof requireOriginForBearer !== "boolean") throw new TypeError("requireOriginForBearer must be a boolean");
   if (typeof exposeSessionToken !== "boolean") throw new TypeError("exposeSessionToken must be a boolean");
+  if (options.extraRoutes) {
+    for (const [key, handler] of Object.entries(options.extraRoutes)) {
+      if (!/^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS) \//.test(key) || typeof handler !== "function") {
+        throw new TypeError("extraRoutes keys must be 'METHOD /route' and values must be handler functions");
+      }
+    }
+  }
   const registrationMode = options.identity?.registration ?? "email";
   const loginMode = options.identity?.login ?? "email";
   const passwordPolicy = { ...defaultPasswordPolicy, ...options.passwordPolicy };
@@ -251,7 +260,7 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
 
   function originIsAllowed(request: Request): boolean {
     const origin = request.headers.get("origin");
-    if (!origin) return !requireOrigin;
+    if (!origin) return !requireOrigin && !requireOriginForBearer;
 
     try {
       const parsedOrigin = new URL(origin);
@@ -275,6 +284,7 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
   }
 
   function originRequiredForRequest(request: Request): boolean {
+    if (requireOriginForBearer) return true;
     if (allowBearer && readBearerToken(request.headers.get("authorization")) !== null) {
       return request.headers.has("origin");
     }
@@ -468,6 +478,13 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
     if (created.created) {
       if (!created.user) throw new TypeError("UserStore must return the created user");
       assertUserIdentity(created.user);
+    }
+    if (!created.created && options.emailVerification) {
+      // Equalize the token-hash work the created path performs so a duplicate
+      // registration does not return measurably earlier when email verification
+      // is enabled. The remaining store write and delivery enqueue stay
+      // application-timed; see the README enumeration-resistance note.
+      await hashSessionToken(createSessionToken());
     }
     await recordAuthEvent({
       type: "registration",
@@ -893,7 +910,7 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
     const route = pathname.slice(basePath.length);
     const method = request.method.toUpperCase();
     if (route === "/session" && method === "GET") {
-      if (!originIsAllowed(request) && request.headers.has("origin")) return response({ error: "invalid_origin" }, 403);
+      if ((request.headers.has("origin") || requireOriginForBearer) && !originIsAllowed(request)) return response({ error: "invalid_origin" }, 403);
       try {
         const resolved = await resolveRotatedSession(request);
         if (!resolved) return response({ error: "unauthenticated" }, 401);
@@ -915,7 +932,7 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
         (route !== "/sessions" && method !== "DELETE")) {
         return response({ error: "method_not_allowed" }, 405, { Allow: route === "/sessions" ? "GET, DELETE" : "DELETE" });
       }
-      if ((method !== "GET" || request.headers.has("origin")) && originRequiredForRequest(request) && !originIsAllowed(request)) {
+      if ((requireOriginForBearer || method !== "GET" || request.headers.has("origin")) && originRequiredForRequest(request) && !originIsAllowed(request)) {
         return response({ error: "invalid_origin" }, 403);
       }
 
@@ -961,7 +978,19 @@ export function createAuth<User extends AuthUser>(options: AuthOptions<User>): A
       (passwordResetRoute && !!options.passwordReset) ||
       (magicLinkRoute && !!options.magicLink) ||
       (totpRoute && !!options.totp);
-    if (!enabled) return response({ error: "not_found" }, 404);
+    if (!enabled) {
+      const extraHandler = options.extraRoutes?.[`${method} ${route}`];
+      if (!extraHandler) return response({ error: "not_found" }, 404);
+      if ((requireOriginForBearer || method !== "GET" || request.headers.has("origin")) && originRequiredForRequest(request) && !originIsAllowed(request)) {
+        return response({ error: "invalid_origin" }, 403);
+      }
+      try {
+        return await extraHandler(request);
+      } catch (error) {
+        if (!(error instanceof RequestError)) await report(`extra ${method} ${route}`, error);
+        return errorResponse(error);
+      }
+    }
     if (method !== "POST") return response({ error: "method_not_allowed" }, 405, { Allow: "POST" });
     if (originRequiredForRequest(request) && !originIsAllowed(request)) return response({ error: "invalid_origin" }, 403);
     try {

@@ -2,6 +2,11 @@
 
 import type {
   AuthActionTokenStore,
+  AuthIdentifier,
+  AuthRateLimiter,
+  AuthRateLimitAction,
+  AuthRequestRateLimitAction,
+  AuthRequestRateLimiter,
   ExpiredRecordStore,
   SessionStore,
   StoredSession,
@@ -402,4 +407,138 @@ export function createD1Stores(db: D1Database): D1AuthStores {
   };
 
   return { sessions, actionTokens, totp, oidcTransactions, oauth2Transactions, steamTransactions, webauthnChallenges, webauthnCredentials };
+}
+
+export interface D1RateLimitWindow {
+  readonly limit: number;
+  readonly windowSeconds: number;
+}
+
+export interface D1RateLimiterOptions {
+  identifier: D1RateLimitWindow;
+  ip: D1RateLimitWindow;
+  /** Epoch milliseconds; injectable to make window boundaries deterministic in tests. */
+  now?: () => number;
+}
+
+interface D1CounterRow {
+  count: number;
+  window_start_ms: number;
+}
+
+function validateRateLimitWindow(name: string, value: D1RateLimitWindow): void {
+  if (!Number.isSafeInteger(value.limit) || value.limit < 1) {
+    throw new RangeError(`${name} rate limit must be a positive safe integer`);
+  }
+  if (!Number.isSafeInteger(value.windowSeconds) || value.windowSeconds < 1 ||
+      value.windowSeconds > Math.floor(Number.MAX_SAFE_INTEGER / 1000)) {
+    throw new RangeError(`${name} rate limit windowSeconds must be a positive safe integer whose milliseconds are safe`);
+  }
+}
+
+async function hashRateLimitKey(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+const rateLimitUpsert =
+  "INSERT INTO auth_rate_limits (key_hash, window_start_ms, count) VALUES (?, ?, 1) " +
+  "ON CONFLICT(key_hash) DO UPDATE SET " +
+  "count = CASE WHEN auth_rate_limits.window_start_ms < excluded.window_start_ms THEN 1 ELSE auth_rate_limits.count + 1 END, " +
+  "window_start_ms = MAX(auth_rate_limits.window_start_ms, excluded.window_start_ms) RETURNING count, window_start_ms";
+
+function retryAfter(row: D1CounterRow, windowSeconds: number, timestamp: number): number {
+  const remainingMs = row.window_start_ms + windowSeconds * 1000 - timestamp;
+  return Math.max(Math.ceil(remainingMs / 1000), 1);
+}
+
+/** Fixed-window rate limiter for the core auth routes, backed by the auth_rate_limits D1 table. */
+export function createD1RateLimiter(db: D1Database, options: D1RateLimiterOptions): AuthRateLimiter {
+  validateRateLimitWindow("identifier", options.identifier);
+  validateRateLimitWindow("ip", options.ip);
+  const now = options.now ?? Date.now;
+
+  return {
+    async check({ action, identifier, ip }: { action: AuthRateLimitAction; identifier: AuthIdentifier; ip: string }) {
+      const dimensions = [
+        { name: `identifier:${identifier.type}`, raw: identifier.value, config: options.identifier },
+        { name: "ip", raw: ip, config: options.ip },
+      ] as const;
+      const digests = await Promise.all(dimensions.map(({ name, raw }) => hashRateLimitKey(`${action}\u0000${name}\u0000${raw}`)));
+      const timestamp = now();
+      const windows = dimensions.map(({ config }) => Math.floor(timestamp / (config.windowSeconds * 1000)) * config.windowSeconds * 1000);
+      const statements = dimensions.map((_, index) => db.prepare(rateLimitUpsert).bind(digests[index]!, windows[index]!));
+      const results = await db.batch<D1CounterRow>(statements);
+      let retryAfterSeconds = 0;
+      for (let index = 0; index < dimensions.length; index += 1) {
+        const row = results[index]?.results?.[0];
+        if (!row || typeof row.count !== "number" || typeof row.window_start_ms !== "number") {
+          throw new Error("D1 rate limiter did not return a counter value");
+        }
+        const dimension = dimensions[index]!;
+        if (row.count > dimension.config.limit) {
+          retryAfterSeconds = Math.max(retryAfterSeconds, retryAfter(row, dimension.config.windowSeconds, timestamp));
+        }
+      }
+      return retryAfterSeconds > 0
+        ? { allowed: false, retryAfterSeconds }
+        : { allowed: true };
+    },
+  };
+}
+
+export interface D1RequestRateLimiterOptions {
+  limit: number;
+  windowSeconds: number;
+  /** Epoch milliseconds; injectable to make window boundaries deterministic in tests. */
+  now?: () => number;
+}
+
+/** Fixed-window rate limiter for the OIDC, OAuth2, Steam, and WebAuthn request handlers. */
+export function createD1RequestRateLimiter(
+  db: D1Database,
+  options: D1RequestRateLimiterOptions,
+): AuthRequestRateLimiter {
+  validateRateLimitWindow("request", { limit: options.limit, windowSeconds: options.windowSeconds });
+  const now = options.now ?? Date.now;
+  const durationMs = options.windowSeconds * 1000;
+
+  return {
+    async check({ action, ip }: { action: AuthRequestRateLimitAction; ip: string }) {
+      const timestamp = now();
+      const windowStart = Math.floor(timestamp / durationMs) * durationMs;
+      const row = await db.prepare(rateLimitUpsert)
+        .bind(await hashRateLimitKey(`${action}\u0000request\u0000${ip}`), windowStart)
+        .first<D1CounterRow>();
+      if (!row || typeof row.count !== "number" || typeof row.window_start_ms !== "number") {
+        throw new Error("D1 request rate limiter did not return a counter value");
+      }
+      if (row.count <= options.limit) return { allowed: true };
+      return { allowed: false, retryAfterSeconds: retryAfter(row, options.windowSeconds, timestamp) };
+    },
+  };
+}
+
+export interface D1RateLimitCleanupOptions {
+  /** Epoch milliseconds; injectable to make cleanup deterministic in tests. */
+  nowMs?: number;
+  /** Longest configured rate-limit window, used to retain active counters. */
+  maxWindowSeconds: number;
+  /** Rows removed per call. Defaults to 500; capped at 1000. */
+  batchSize?: number;
+}
+
+/** Reclaims finished rate-limit windows; call periodically from a scheduled task alongside auth.cleanupExpired(). */
+export async function cleanupD1RateLimits(db: D1Database, options: D1RateLimitCleanupOptions): Promise<void> {
+  const nowMs = options.nowMs ?? Date.now();
+  const batchSize = options.batchSize ?? 500;
+  if (!Number.isSafeInteger(nowMs) || nowMs < 0) throw new RangeError("nowMs must be a non-negative safe integer");
+  validateRateLimitWindow("rate-limit cleanup", { limit: 1, windowSeconds: options.maxWindowSeconds });
+  if (!Number.isSafeInteger(batchSize) || batchSize < 1 || batchSize > 1000) {
+    throw new RangeError("batchSize must be between 1 and 1000");
+  }
+  const cutoff = nowMs - options.maxWindowSeconds * 1000;
+  await db.prepare(
+    "DELETE FROM auth_rate_limits WHERE key_hash IN (SELECT key_hash FROM auth_rate_limits WHERE window_start_ms < ? ORDER BY window_start_ms LIMIT ?)",
+  ).bind(cutoff, batchSize).run();
 }

@@ -83,6 +83,32 @@ Use the real hostname in `allowedHosts`. Resolve client IPs only from a trusted 
 
 The adapters implement the persistence contracts already used by `createAuth` and the optional protocol handlers. They do not create application user tables, hash passwords, or apply migrations automatically.
 
+#### Rate limiting with D1
+
+`@shtora/auth/d1` also exports fixed-window rate limiters backed by a shared `auth_rate_limits` table, restored after 0.2.0 dropped them:
+
+```ts
+import {
+  createD1RateLimiter,
+  createD1RequestRateLimiter,
+  cleanupD1RateLimits,
+  createD1Stores,
+} from "@shtora/auth/d1";
+
+const rateLimiter = createD1RateLimiter(env.DB, {
+  identifier: { limit: 5, windowSeconds: 300 },   // per account identifier
+  ip: { limit: 20, windowSeconds: 300 },          // per client IP
+});
+const requestRateLimiter = createD1RequestRateLimiter(env.DB, {
+  limit: 30,
+  windowSeconds: 300,
+});
+```
+
+`createD1RateLimiter` implements `AuthRateLimiter` for the core routes (register, login, verification, reset, magic link, TOTP) and counts both an identifier dimension and an IP dimension; the request is denied when either exceeds its limit, with `retryAfterSeconds` from the longest exhausted window. `createD1RequestRateLimiter` implements `AuthRequestRateLimiter` for the OIDC/OAuth2/Steam/WebAuthn handlers. Keys are SHA-256 hashed before storage. `cleanupD1RateLimits(db, { nowMs, maxWindowSeconds })` reclaims finished windows; call it from your scheduled task with the largest configured window.
+
+The PostgreSQL adapter does not ship rate limiter factories; implement `AuthRateLimiter`/`AuthRequestRateLimiter` in your application against the same contract.
+
 ### Cloudflare D1
 
 `@shtora/auth/d1` uses the D1 binding provided by the Worker environment:
@@ -147,7 +173,7 @@ export default {
 
 Create the Worker client inside the handler; do not cache it globally. Follow Hyperdrive's connection lifecycle rather than calling `client.end()` per request. Configure the Hyperdrive binding and current Node.js compatibility settings required by Cloudflare for the `pg` version you support. For Node/Bun servers, pass a checked-out client from the application's pool and release it according to the driver's lifecycle.
 
-The PostgreSQL migration is `migrations/postgres/0001_auth_store_tables.sql`. Apply it through the consuming application's PostgreSQL migration tooling. The adapter does not run migrations. The package's `pg` peer is optional; install it only when using this adapter.
+The PostgreSQL migration is `migrations/postgres/0001_auth_store_tables.sql`. Apply it through the consuming application's PostgreSQL migration tooling. The adapter does not run migrations. The package's `pg` peer is optional; install it only when using this adapter. The rate-limit migration is `0002_auth_rate_limits.sql` in both directories; apply it alongside `0001` when using the D1 rate limiters.
 
 After release, treat each `0001` migration as immutable. For schema corrections, write a new forward migration, test it against both a fresh database and a copy of the prior schema/data, and take an appropriate backup before applying it. The consuming application owns PostgreSQL migration history; Wrangler owns the D1 migration history. `auth_totp_records.last_accepted_step` was added before the first release; consumers who applied an earlier copy of `0001` need a forward `ALTER TABLE` adding it as a nullable column rather than a re-run of the original migration.
 
@@ -163,7 +189,7 @@ Both adapters implement the same declared store contracts. D1 has local workerd 
 | OIDC/OAuth2/Steam transaction stores | ✓ | ✓ |
 | WebAuthn challenge and credential stores | ✓ | ✓ |
 
-The adapters do not provide `UserStore`, `CredentialVerifier`, or rate limiters. Configure an application-owned shared rate limiter for public endpoints. Cloudflare's Rate Limiting binding is approximate and regional; it is not a strict global account lockout. Do not use KV as the authoritative store for one-time token consumption or immediate revocation.
+The adapters do not provide `UserStore` or `CredentialVerifier`. The D1 adapter ships fixed-window rate limiter factories (see [Rate limiting with D1](#rate-limiting-with-d1)); the PostgreSQL adapter expects an application-owned shared rate limiter for public endpoints. Cloudflare's Rate Limiting binding is approximate and regional; it is not a strict global account lockout. Do not use KV as the authoritative store for one-time token consumption or immediate revocation.
 
 ## Routes
 
@@ -189,7 +215,50 @@ The default base path is `/api/auth`; set `basePath` to change it.
 | `POST` | `/api/auth/magic-link/request` | Optional; sends a magic link with an enumeration-resistant response. |
 | `POST` | `/api/auth/magic-link/confirm` | Optional; consumes a one-time magic link token and sets a session. |
 
-POST and DELETE requests require a same-origin `Origin` header by default. Requests with a well-formed Bearer token may omit `Origin`; a supplied `Origin` must still match. `GET /api/auth/session` allows a missing `Origin`, but can refresh idle expiry or rotate the session token when those options are enabled. Keep this check enabled for browser cookie authentication unless equivalent CSRF protection is in place.
+POST and DELETE requests require a same-origin `Origin` header by default. Requests with a well-formed Bearer token may omit `Origin`; a supplied `Origin` must still match. Set `requireOriginForBearer: true` to require a same-origin `Origin` even for Bearer-authenticated requests (for APIs served from the same origin that still want CSRF protection). `GET /api/auth/session` allows a missing `Origin`, but can refresh idle expiry or rotate the session token when those options are enabled. Keep this check enabled for browser cookie authentication unless equivalent CSRF protection is in place.
+
+`AuthOptions.extraRoutes` registers additional handlers keyed by `"METHOD /path"` (path relative to `basePath`). They run after the built-in route match and receive the same origin and host validation:
+
+```ts
+createAuth({
+  // ...
+  extraRoutes: {
+    "GET /api/auth/me/preferences": async (request) => {
+      const session = await auth.getSession(request);
+      // ...
+    },
+  },
+});
+```
+
+### Error codes
+
+JSON error responses use a single `error` field:
+
+| Code | Status | Meaning |
+| --- | --- | --- |
+| `invalid_request` | 400 | Malformed body, invalid identifiers, or policy-blocked password. |
+| `invalid_credentials` | 400 | Login password did not verify. |
+| `invalid_token` | 400 | Expired, used, or unknown one-time token (email verification, reset, magic link, TOTP challenge). |
+| `invalid_origin` | 403 | Missing or cross-origin `Origin` header on a state-changing request. |
+| `invalid_host` | 403 | `Host` not in `allowedHosts`. |
+| `unauthenticated` | 401 | No valid session for a protected route. |
+| `rate_limited` | 429 | Core-route rate limit exhausted; `Retry-After` is set. |
+| `unsupported_media_type` | 415 | Body `Content-Type` is not JSON. |
+| `request_too_large` | 413 | Body exceeds `maxRequestBytes`. |
+| `method_not_allowed` | 405 | Method not supported on the route. |
+| `not_found` | 404 | Unknown route. |
+| `internal_error` | 500 | Unexpected failure; details go to `onError`, not the response. |
+
+Protocol handlers (OIDC/OAuth2/Steam) return plain-text `Sign-in failed` responses instead, and WebAuthn uses its own JSON codes. Pass `onError(event)` to observe unexpected adapter, policy, and delivery errors; `event.operation` is a string such as `"login"` or `"extra POST /boom"`, and HTTP responses stay generic:
+
+```ts
+createAuth({
+  // ...
+  onError({ operation, error }) {
+    logger.error({ operation, error });
+  },
+});
 
 ## Registration and login identifiers
 
@@ -405,7 +474,8 @@ Forward POST `/webauthn/registration/options`, `/webauthn/registration/verify`, 
 - `@shtora/auth/oauth2`: `createOAuth2`, provider presets (`createGitHubOAuth2`, `createDiscordOAuth2`, `createSpotifyOAuth2`), configuration helpers (`githubOAuth2Config`, `discordOAuth2Config`, `spotifyOAuth2Config`), typed profiles (`GitHubProfile`, `DiscordProfile`, `SpotifyProfile`), and OAuth2 transaction-store, tokens, configuration, and handler types.
 - `@shtora/auth/steam`: `createSteamAuth` and Steam configuration, profile, player summary, and handler types.
 - `@shtora/auth/webauthn`: `createWebAuthn` and WebAuthn challenge-store, credential-store, options, and user types.
-- `@shtora/auth/d1`: `createD1Stores` and D1-backed implementations of the persistent store contracts.
+- `@shtora/auth/totp`: the TOTP primitives (`verifyTotp`, `createTotpSecret`, `createRecoveryCodes`, `createOtpauthUri`, `base32Encode`, `base32Decode`, `constantTimeEqual`, `normalizeRecoveryCode`) as a dedicated subpath import (the root entry point also re-exports them).
+- `@shtora/auth/d1`: `createD1Stores`, the D1-backed implementations of the persistent store contracts, and the D1 rate-limiter factories (`createD1RateLimiter`, `createD1RequestRateLimiter`, `cleanupD1RateLimits`).
 - `@shtora/auth/postgres`: `createPostgresStores`, `PostgresConnection`, and PostgreSQL-backed implementations of the persistent store contracts.
 
 Install `openid-client` for `@shtora/auth/oidc`, `@simplewebauthn/server` for `@shtora/auth/webauthn`, `@cloudflare/workers-types` for D1 adapter types, and `pg` for the Hyperdrive/PostgreSQL example. The core entry point and the OAuth2/Steam modules do not load database clients.

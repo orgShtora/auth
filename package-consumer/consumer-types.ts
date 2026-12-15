@@ -4,6 +4,7 @@ import { createOidc } from "@shtora/auth/oidc";
 import { createOAuth2 } from "@shtora/auth/oauth2";
 import { createPostgresStores, type PostgresConnection } from "@shtora/auth/postgres";
 import { createSteamAuth } from "@shtora/auth/steam";
+import { verifyTotp } from "@shtora/auth/totp";
 import { createWebAuthn } from "@shtora/auth/webauthn";
 import type { Client } from "pg";
 
@@ -23,3 +24,4 @@ void d1Stores.sessions;
 void d1Stores.steamTransactions;
 void postgresStores;
 void requestRateLimiter;
+void verifyTotp;

@@ -238,6 +238,22 @@ describe("OIDC handlers created by factories", () => {
     expect(typeof slack).toBe("function");
   });
 
+  test("OIDC presets reject a successPath containing a percent escape", () => {
+    const { store } = createDummyStore();
+    const base = {
+      clientId: "test-client",
+      callbackUrl: "https://example.test/callback",
+      successPath: "/%2e%2e/admin",
+      transactions: store,
+      auth: dummyAuth,
+      rateLimiter: dummyRateLimiter,
+      resolveClientIp: () => "127.0.0.1",
+      resolveUser: async () => ({ id: "user_1" }),
+    };
+    expect(() => createGoogleOidc(base)).toThrow("successPath must be a fixed absolute same-origin path");
+    expect(() => createAppleOidc(base)).toThrow("successPath must be a fixed absolute same-origin path");
+  });
+
   test("OIDC callback passes typed provider claims to resolveUser and normalizes issuer trailing slash", async () => {
     let capturedClaims: GoogleIdTokenClaims | undefined;
     let capturedIssuer: string | undefined;

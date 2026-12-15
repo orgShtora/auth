@@ -118,6 +118,13 @@ describe("OAuth 2.0 configuration validation", () => {
         successPath: "http://evil.com/phish",
       }),
     ).toThrow("successPath must be a fixed absolute same-origin path");
+
+    expect(() =>
+      createOAuth2({
+        ...validBase,
+        successPath: "/%2e%2e/%2e%2e/admin",
+      }),
+    ).toThrow("successPath must be a fixed absolute same-origin path");
   });
 });
 

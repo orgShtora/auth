@@ -1,3 +1,14 @@
+import {
+  callbackHostMatches,
+  clearStateCookie,
+  protocolFailure,
+  protocolRateLimited,
+  protocolReport,
+  randomBase64Url,
+  readStateCookie,
+  stateCookie,
+  stateCookieName as protocolStateCookieName,
+} from "./protocol-helpers.js";
 import type { AuthApi, AuthRequestRateLimiter, AuthUser, ExpiredRecordStore } from "./types.js";
 
 export interface SteamPlayerSummary {
@@ -60,18 +71,9 @@ export interface SteamConfig<User extends AuthUser> {
 }
 
 const cookiePrefix = "__Host-shtora.steam-state-";
-const stateCookieName = (state: string): string | null =>
-  /^[A-Za-z0-9_-]{1,128}$/.test(state) ? `${cookiePrefix}${state}` : null;
+const stateCookieName = (state: string): string | null => protocolStateCookieName(cookiePrefix, state);
 const defaultTtlSeconds = 600;
 const steamOpenIdEndpoint = "https://steamcommunity.com/openid/login";
-
-function randomBase64Url(byteCount: number): string {
-  const bytes = new Uint8Array(byteCount);
-  crypto.getRandomValues(bytes);
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]!);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
 
 function steamNonceTimeMs(nonce: string): number | null {
   const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)/.exec(nonce);
@@ -86,7 +88,7 @@ export function createSteamAuth<User extends AuthUser>(options: SteamConfig<User
   if (callbackUrl.protocol !== "https:") {
     throw new TypeError("callbackUrl must use HTTPS");
   }
-  if (!options.successPath.startsWith("/") || options.successPath.startsWith("//") || /[?#\\]/.test(options.successPath)) {
+  if (!options.successPath.startsWith("/") || options.successPath.startsWith("//") || /[?#\\%]/.test(options.successPath)) {
     throw new TypeError("successPath must be a fixed absolute same-origin path");
   }
 
@@ -101,42 +103,8 @@ export function createSteamAuth<User extends AuthUser>(options: SteamConfig<User
     throw new TypeError("transactions store with create, consume, and deleteExpired is required");
   }
 
-  const cookie = (name: string, state: string, maxAge: number): string =>
-    `${name}=${state}; Path=/; Max-Age=${maxAge}; Secure; HttpOnly; SameSite=Lax`;
-  const clearCookie = (name: string): string =>
-    `${name}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax`;
-
-  const readStateCookie = (request: Request, name: string): string | null => {
-    let found: string | null = null;
-    for (const value of (request.headers.get("cookie") ?? "").split(";")) {
-      const pair = value.trim();
-      const equals = pair.indexOf("=");
-      if (equals < 0 || pair.slice(0, equals) !== name) continue;
-      if (found !== null) return null;
-      found = pair.slice(equals + 1);
-    }
-    return found;
-  };
-
   const callbackRequestUrl = (request: Request): URL | null => {
-    const host = request.headers.get("host");
-    if (host) {
-      try {
-        const requestAuthority = new URL(`https://${host}`);
-        if (
-          requestAuthority.host !== callbackUrl.host ||
-          requestAuthority.username ||
-          requestAuthority.password ||
-          requestAuthority.pathname !== "/" ||
-          requestAuthority.search ||
-          requestAuthority.hash
-        ) {
-          return null;
-        }
-      } catch {
-        return null;
-      }
-    }
+    if (!callbackHostMatches(request, callbackUrl)) return null;
     const incoming = new URL(request.url);
     if (incoming.pathname !== callbackUrl.pathname) return null;
     for (const key of new Set(incoming.searchParams.keys())) {
@@ -147,47 +115,23 @@ export function createSteamAuth<User extends AuthUser>(options: SteamConfig<User
     return incoming;
   };
 
-  const report = async (operation: "start" | "callback" | "cleanup", error: unknown) => {
-    try {
-      await options.onError?.({ operation, error });
-    } catch {
-      /* observer failures do not affect the response */
-    }
-  };
+  const report = async (operation: "start" | "callback" | "cleanup", error: unknown) =>
+    protocolReport(options, operation, error);
 
-  const failure = (headers?: HeadersInit, status = 400) =>
-    new Response("Sign-in failed", {
-      status,
-      headers: {
-        "Cache-Control": "no-store",
-        "Content-Type": "text/plain; charset=utf-8",
-        ...Object.fromEntries(new Headers(headers)),
-      },
-    });
-
-  const rateLimited = async (
+  const rateLimited = (
     action: "steam-start" | "steam-callback",
     request: Request,
     headers?: Headers,
-  ): Promise<Response | null> => {
-    try {
-      const ip = await options.resolveClientIp(request);
-      const decision = ip
-        ? await options.rateLimiter.check({ action, ip })
-        : { allowed: false, retryAfterSeconds: 60 };
-      if (decision.allowed) return null;
-      const seconds =
-        Number.isSafeInteger(decision.retryAfterSeconds) && decision.retryAfterSeconds! > 0
-          ? decision.retryAfterSeconds!
-          : 60;
-      const responseHeaders = new Headers(headers);
-      responseHeaders.set("Retry-After", String(seconds));
-      return failure(responseHeaders, 429);
-    } catch (error) {
-      await report(action === "steam-start" ? "start" : "callback", error);
-      return failure(headers, 503);
-    }
-  };
+  ): Promise<Response | null> =>
+    protocolRateLimited({
+      action,
+      operation: action === "steam-start" ? "start" : "callback",
+      request,
+      headers,
+      resolveClientIp: options.resolveClientIp,
+      rateLimiter: options.rateLimiter,
+      observer: options,
+    });
 
   const verifyWithSteam = async (searchParams: URLSearchParams): Promise<boolean> => {
     const body = new URLSearchParams();
@@ -253,27 +197,27 @@ export function createSteamAuth<User extends AuthUser>(options: SteamConfig<User
         const returnedTo = callbackRequest?.searchParams.get("openid.return_to");
 
         if (mode !== "id_res" || !claimedId) {
-          return failure(headers);
+          return protocolFailure(headers);
         }
 
         const name = state ? stateCookieName(state) : null;
-        if (name) headers = new Headers({ "Cache-Control": "no-store", "Set-Cookie": clearCookie(name) });
+        if (name) headers = new Headers({ "Cache-Control": "no-store", "Set-Cookie": clearStateCookie(name) });
         const limited = await rateLimited("steam-callback", request, headers);
         if (limited) return limited;
 
         if (!callbackRequest || !state || !name || readStateCookie(request, name) !== state) {
-          return failure(headers);
+          return protocolFailure(headers);
         }
 
         const expectedReturnTo = new URL(options.callbackUrl);
         expectedReturnTo.searchParams.set("state", state);
         // The signed return_to binds Steam's assertion to this browser's state and callback URL.
         // Only trust it when the assertion signs it; see the openid.signed checks below.
-        if (returnedTo !== expectedReturnTo.href) return failure(headers);
+        if (returnedTo !== expectedReturnTo.href) return protocolFailure(headers);
 
         const steamIdMatch = /^https:\/\/steamcommunity\.com\/openid\/id\/(\d{17,25})$/.exec(claimedId);
         if (!steamIdMatch || !steamIdMatch[1]) {
-          return failure(headers);
+          return protocolFailure(headers);
         }
         const steamId = steamIdMatch[1];
 
@@ -282,11 +226,11 @@ export function createSteamAuth<User extends AuthUser>(options: SteamConfig<User
         // require the claimed and asserted identifiers to match (section 11.4), so an
         // unsigned substitution cannot ride along with a valid signature.
         const signedFields = callbackRequest.searchParams.get("openid.signed");
-        if (!signedFields) return failure(headers);
+        if (!signedFields) return protocolFailure(headers);
         const signed = new Set(signedFields.split(",").map((field) => field.trim()).filter((field) => field.length > 0));
-        if (!signed.has("claimed_id") || !signed.has("return_to") || !signed.has("response_nonce")) return failure(headers);
+        if (!signed.has("claimed_id") || !signed.has("return_to") || !signed.has("response_nonce")) return protocolFailure(headers);
         const identity = callbackRequest.searchParams.get("openid.identity");
-        if (identity === null || identity !== claimedId) return failure(headers);
+        if (identity === null || identity !== claimedId) return protocolFailure(headers);
 
         // The nonce timestamp bounds how long a captured assertion stays usable;
         // consuming the single-use transaction below rejects a replay even inside that window.
@@ -294,38 +238,38 @@ export function createSteamAuth<User extends AuthUser>(options: SteamConfig<User
         const nonceTimeMs = nonce ? steamNonceTimeMs(nonce) : null;
         const nowMs = Date.now();
         if (nonceTimeMs === null || nowMs - nonceTimeMs > ttl * 1000 || nonceTimeMs - nowMs > 60_000) {
-          return failure(headers);
+          return protocolFailure(headers);
         }
 
         const transaction = await options.transactions.consume({ state, nowMs });
         if (!transaction || transaction.state !== state || transaction.expiresAtMs <= nowMs) {
-          return failure(headers);
+          return protocolFailure(headers);
         }
 
         // Verify the signed assertion with Steam before resolving the account.
         const isValid = await verifyWithSteam(callbackRequest.searchParams);
         if (!isValid) {
-          return failure(headers);
+          return protocolFailure(headers);
         }
 
         const player = await fetchPlayerSummary(steamId);
         const profile: SteamProfile = { steamId, player };
         const user = await options.resolveUser({ steamId, profile, request });
-        if (!user) return failure(headers);
+        if (!user) return protocolFailure(headers);
 
         const sessionResponse = await options.auth.createSessionResponse(request, user.id);
         if (sessionResponse.status !== 200) {
-          return failure(headers, sessionResponse.status >= 500 ? 500 : 400);
+          return protocolFailure(headers, sessionResponse.status >= 500 ? 500 : 400);
         }
 
         const responseHeaders = new Headers(sessionResponse.headers);
-        responseHeaders.append("Set-Cookie", clearCookie(name));
+        responseHeaders.append("Set-Cookie", clearStateCookie(name));
         responseHeaders.set("Location", new URL(options.successPath, callbackUrl.origin).href);
         responseHeaders.set("Cache-Control", "no-store");
         return new Response(null, { status: 303, headers: responseHeaders });
       } catch (error) {
         await report("callback", error);
-        return failure(headers);
+        return protocolFailure(headers);
       }
     }
 
@@ -358,14 +302,14 @@ export function createSteamAuth<User extends AuthUser>(options: SteamConfig<User
         status: 302,
         headers: {
           Location: destination.href,
-          "Set-Cookie": cookie(name, state, ttl),
+          "Set-Cookie": stateCookie(name, state, ttl),
           "Cache-Control": "no-store",
           "Referrer-Policy": "no-referrer",
         },
       });
     } catch (error) {
       await report("start", error);
-      return failure();
+      return protocolFailure();
     }
   };
 

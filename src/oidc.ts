@@ -1,4 +1,14 @@
 import * as oidc from "openid-client";
+import {
+  callbackHostMatches,
+  clearStateCookie,
+  protocolFailure,
+  protocolRateLimited,
+  protocolReport,
+  readStateCookie,
+  stateCookie,
+  stateCookieName as protocolStateCookieName,
+} from "./protocol-helpers.js";
 import type { AuthApi, AuthRequestRateLimiter, AuthUser, ExpiredRecordStore } from "./types.js";
 
 export interface OidcTransaction {
@@ -44,8 +54,7 @@ export interface OidcConfig<User extends AuthUser, Claims = Record<string, unkno
 }
 
 const cookiePrefix = "__Host-shtora.oidc-state-";
-const stateCookieName = (state: string): string | null =>
-  /^[A-Za-z0-9_-]{1,128}$/.test(state) ? `${cookiePrefix}${state}` : null;
+const stateCookieName = (state: string): string | null => protocolStateCookieName(cookiePrefix, state);
 const defaultTtlSeconds = 600;
 
 /** Creates a Web-Request handler for GET /start and GET /callback. */
@@ -58,7 +67,7 @@ export function createOidc<User extends AuthUser, Claims = Record<string, unknow
   if (callbackUrl.protocol !== "https:" || callbackUrl.username || callbackUrl.password || callbackUrl.search || callbackUrl.hash) {
     throw new TypeError("callbackUrl must be an HTTPS URL without credentials, query, or fragment");
   }
-  if (!options.successPath.startsWith("/") || options.successPath.startsWith("//") || /[?#\\]/.test(options.successPath)) {
+  if (!options.successPath.startsWith("/") || options.successPath.startsWith("//") || /[?#\\%]/.test(options.successPath)) {
     throw new TypeError("successPath must be a fixed absolute same-origin path");
   }
   const ttl = options.transactionTtlSeconds ?? defaultTtlSeconds;
@@ -74,32 +83,8 @@ export function createOidc<User extends AuthUser, Claims = Record<string, unknow
       throw error;
     }
   };
-  const cookie = (name: string, state: string, maxAge: number): string =>
-    `${name}=${state}; Path=/; Max-Age=${maxAge}; Secure; HttpOnly; SameSite=Lax`;
-  const clearCookie = (name: string): string =>
-    `${name}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax`;
-  const readStateCookie = (request: Request, name: string): string | null => {
-    let found: string | null = null;
-    for (const value of (request.headers.get("cookie") ?? "").split(";")) {
-      const pair = value.trim();
-      const equals = pair.indexOf("=");
-      if (equals < 0 || pair.slice(0, equals) !== name) continue;
-      if (found !== null) return null;
-      found = pair.slice(equals + 1);
-    }
-    return found;
-  };
   const callbackRequestUrl = (request: Request): URL | null => {
-    const host = request.headers.get("host");
-    if (host) {
-      try {
-        const requestAuthority = new URL(`https://${host}`);
-        if (requestAuthority.host !== callbackUrl.host || requestAuthority.username || requestAuthority.password ||
-            requestAuthority.pathname !== "/" || requestAuthority.search || requestAuthority.hash) return null;
-      } catch {
-        return null;
-      }
-    }
+    if (!callbackHostMatches(request, callbackUrl)) return null;
     const incoming = new URL(request.url);
     if (incoming.pathname !== callbackUrl.pathname) return null;
     const callback = new URL(options.callbackUrl);
@@ -111,33 +96,22 @@ export function createOidc<User extends AuthUser, Claims = Record<string, unknow
     }
     return callback;
   };
-  const report = async (operation: "start" | "callback" | "cleanup", error: unknown) => {
-    try { await options.onError?.({ operation, error }); } catch { /* observer failures do not affect the response */ }
-  };
-  const failure = (headers?: HeadersInit, status = 400) => new Response("Sign-in failed", {
-    status,
-    headers: { "Cache-Control": "no-store", "Content-Type": "text/plain; charset=utf-8", ...Object.fromEntries(new Headers(headers)) },
-  });
-  const rateLimited = async (
+  const report = async (operation: "start" | "callback" | "cleanup", error: unknown) =>
+    protocolReport(options, operation, error);
+  const rateLimited = (
     action: "oidc-start" | "oidc-callback",
     request: Request,
     headers?: Headers,
-  ): Promise<Response | null> => {
-    try {
-      const ip = await options.resolveClientIp(request);
-      const decision = ip ? await options.rateLimiter.check({ action, ip }) : { allowed: false, retryAfterSeconds: 60 };
-      if (decision.allowed) return null;
-      const seconds = Number.isSafeInteger(decision.retryAfterSeconds) && decision.retryAfterSeconds! > 0
-        ? decision.retryAfterSeconds!
-        : 60;
-      const responseHeaders = new Headers(headers);
-      responseHeaders.set("Retry-After", String(seconds));
-      return failure(responseHeaders, 429);
-    } catch (error) {
-      await report(action === "oidc-start" ? "start" : "callback", error);
-      return failure(headers, 503);
-    }
-  };
+  ): Promise<Response | null> =>
+    protocolRateLimited({
+      action,
+      operation: action === "oidc-start" ? "start" : "callback",
+      request,
+      headers,
+      resolveClientIp: options.resolveClientIp,
+      rateLimiter: options.rateLimiter,
+      observer: options,
+    });
 
   const handler = async (request: Request): Promise<Response> => {
 
@@ -149,12 +123,12 @@ export function createOidc<User extends AuthUser, Claims = Record<string, unknow
         const callbackRequest = callbackRequestUrl(request);
         const state = callbackRequest?.searchParams.get("state");
         const name = state ? stateCookieName(state) : null;
-        if (name) headers = new Headers({ "Cache-Control": "no-store", "Set-Cookie": clearCookie(name) });
+        if (name) headers = new Headers({ "Cache-Control": "no-store", "Set-Cookie": clearStateCookie(name) });
         const limited = await rateLimited("oidc-callback", request, headers);
         if (limited) return limited;
-        if (!callbackRequest || !state || !name || readStateCookie(request, name) !== state) return failure(headers);
+        if (!callbackRequest || !state || !name || readStateCookie(request, name) !== state) return protocolFailure(headers);
         const transaction = await options.transactions.consume({ state, nowMs: Date.now() });
-        if (!transaction || transaction.state !== state || transaction.expiresAtMs <= Date.now()) return failure(headers);
+        if (!transaction || transaction.state !== state || transaction.expiresAtMs <= Date.now()) return protocolFailure(headers);
         const client = await getConfig();
         const tokens = await oidc.authorizationCodeGrant(
           client,
@@ -169,25 +143,25 @@ export function createOidc<User extends AuthUser, Claims = Record<string, unknow
         );
         const claims = tokens.claims();
         const normalizeIssuer = (iss: string): string => iss.replace(/\/+$/, "");
-        if (!claims?.sub || normalizeIssuer(claims.iss) !== normalizeIssuer(issuerUrl.href)) return failure(headers);
+        if (!claims?.sub || normalizeIssuer(claims.iss) !== normalizeIssuer(issuerUrl.href)) return protocolFailure(headers);
         const user = await options.resolveUser({
           issuer: claims.iss,
           subject: claims.sub,
           claims: claims as unknown as Claims,
         });
-        if (!user) return failure(headers);
+        if (!user) return protocolFailure(headers);
         const sessionResponse = await options.auth.createSessionResponse(request, user.id);
         if (sessionResponse.status !== 200) {
-          return failure(headers, sessionResponse.status >= 500 ? 500 : 400);
+          return protocolFailure(headers, sessionResponse.status >= 500 ? 500 : 400);
         }
         const responseHeaders = new Headers(sessionResponse.headers);
-        responseHeaders.append("Set-Cookie", clearCookie(name));
+        responseHeaders.append("Set-Cookie", clearStateCookie(name));
         responseHeaders.set("Location", new URL(options.successPath, callbackUrl.origin).href);
         responseHeaders.set("Cache-Control", "no-store");
         return new Response(null, { status: 303, headers: responseHeaders });
       } catch (error) {
         await report("callback", error);
-        return failure(headers);
+        return protocolFailure(headers);
       }
     }
 
@@ -215,13 +189,13 @@ export function createOidc<User extends AuthUser, Claims = Record<string, unknow
       });
       return new Response(null, { status: 302, headers: {
         Location: destination.href,
-        "Set-Cookie": cookie(name, state, ttl),
+        "Set-Cookie": stateCookie(name, state, ttl),
         "Cache-Control": "no-store",
         "Referrer-Policy": "no-referrer",
       } });
     } catch (error) {
       await report("start", error);
-      return failure();
+      return protocolFailure();
     }
   };
   return Object.assign(handler, {

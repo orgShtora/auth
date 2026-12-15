@@ -373,8 +373,89 @@ describe("Bearer token authentication in createAuth", () => {
     expect(sessionRes.status).toBe(401);
   });
 
-  test("Bearer request that supplies an invalid Origin is rejected", async () => {
-    const { auth } = setup({ exposeSessionToken: true });
+  test("requireOriginForBearer rejects Bearer requests without an Origin", async () => {
+    const { auth } = setup({ requireOriginForBearer: true });
+    await auth.handle(
+      new Request(`${origin}/api/auth/register`, {
+        method: "POST",
+        headers: { Origin: origin, "Content-Type": "application/json" },
+        body: JSON.stringify({ email: "strict@example.test", password }),
+      }),
+    );
+    const loginRes = await auth.handle(
+      new Request(`${origin}/api/auth/login`, {
+        method: "POST",
+        headers: { Origin: origin, "Content-Type": "application/json" },
+        body: JSON.stringify({ email: "strict@example.test", password }),
+      }),
+    );
+    const token = loginRes.headers.get("set-cookie")?.match(/__Host-shtora\.session=([a-f0-9]{64})/)?.[1];
+    expect(token).toBeDefined();
+
+    const noOrigin = await auth.handle(
+      new Request(`${origin}/api/auth/sessions`, {
+        headers: { Authorization: `Bearer ${token}` },
+      }),
+    );
+    expect(noOrigin.status).toBe(403);
+    expect(await noOrigin.json()).toEqual({ error: "invalid_origin" });
+
+    const sameOrigin = await auth.handle(
+      new Request(`${origin}/api/auth/sessions`, {
+        headers: { Authorization: `Bearer ${token}`, Origin: origin },
+      }),
+    );
+    expect(sameOrigin.status).toBe(200);
+  });
+
+  test("requireOriginForBearer must be a boolean", () => {
+    expect(() => setup({ requireOriginForBearer: "yes" as unknown as boolean }))
+      .toThrow("requireOriginForBearer must be a boolean");
+  });
+
+  test("extraRoutes serves a custom route with origin validation and error mapping", async () => {
+    const seen: string[] = [];
+    const { auth } = setup({
+      extraRoutes: {
+        "GET /ping": async () => new Response("pong", { status: 200 }),
+        "POST /boom": async () => {
+          throw new Error("exploded");
+        },
+      },
+      async onError({ operation, error }) {
+        seen.push(`${operation}:${(error as Error).message}`);
+      },
+    });
+
+    const ping = await auth.handle(new Request(`${origin}/api/auth/ping`));
+    expect(ping.status).toBe(200);
+    expect(await ping.text()).toBe("pong");
+
+    const crossOrigin = await auth.handle(new Request(`${origin}/api/auth/boom`, {
+      method: "POST",
+      headers: { Origin: "https://attacker.example.test" },
+    }));
+    expect(crossOrigin.status).toBe(403);
+    expect(await crossOrigin.json()).toEqual({ error: "invalid_origin" });
+
+    const boom = await auth.handle(new Request(`${origin}/api/auth/boom`, {
+      method: "POST",
+      headers: { Origin: origin },
+    }));
+    expect(boom.status).toBe(500);
+    expect(await boom.json()).toEqual({ error: "internal_error" });
+    expect(seen).toEqual(["extra POST /boom:exploded"]);
+
+    const wrongMethod = await auth.handle(new Request(`${origin}/api/auth/ping`, { method: "POST" }));
+    expect(wrongMethod.status).toBe(404);
+  });
+
+  test("extraRoutes rejects malformed keys at construction", () => {
+    expect(() => setup({ extraRoutes: { "ping": async () => new Response() } }))
+      .toThrow("extraRoutes keys must be 'METHOD /route' and values must be handler functions");
+  });
+
+  test("Bearer request that supplies an invalid Origin is rejected", async () => {    const { auth } = setup({ exposeSessionToken: true });
     await auth.handle(
       new Request(`${origin}/api/auth/register`, {
         method: "POST",

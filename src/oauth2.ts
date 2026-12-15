@@ -1,4 +1,16 @@
 import type { AuthApi, AuthRequestRateLimiter, AuthUser, ExpiredRecordStore } from "./types.js";
+import {
+  callbackHostMatches,
+  clearStateCookie,
+  protocolFailure,
+  protocolRateLimited,
+  protocolReport,
+  randomBase64Url,
+  readStateCookie,
+  sha256Base64Url,
+  stateCookie,
+  stateCookieName as protocolStateCookieName,
+} from "./protocol-helpers.js";
 
 export interface OAuth2Transaction {
   readonly state: string;
@@ -52,26 +64,9 @@ export interface OAuth2Config<User extends AuthUser, Profile = Record<string, un
 }
 
 const cookiePrefix = "__Host-shtora.oauth2-state-";
-const stateCookieName = (state: string): string | null =>
-  /^[A-Za-z0-9_-]{1,128}$/.test(state) ? `${cookiePrefix}${state}` : null;
 const defaultTtlSeconds = 600;
 
-function randomBase64Url(byteCount: number): string {
-  const bytes = new Uint8Array(byteCount);
-  crypto.getRandomValues(bytes);
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]!);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-async function calculatePKCECodeChallenge(verifier: string): Promise<string> {
-  const encoder = new TextEncoder();
-  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(verifier));
-  const bytes = new Uint8Array(digest);
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]!);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
+const stateCookieName = (state: string): string | null => protocolStateCookieName(cookiePrefix, state);
 
 /** Creates a Web-Request handler for OAuth 2.0 Authorization Code Flow with PKCE. */
 export function createOAuth2<User extends AuthUser, Profile = Record<string, unknown>>(
@@ -90,7 +85,7 @@ export function createOAuth2<User extends AuthUser, Profile = Record<string, unk
       throw new TypeError("userInfoUrl must use HTTPS and must not contain credentials");
     }
   }
-  if (!options.successPath.startsWith("/") || options.successPath.startsWith("//") || /[?#\\]/.test(options.successPath)) {
+  if (!options.successPath.startsWith("/") || options.successPath.startsWith("//") || /[?#\\%]/.test(options.successPath)) {
     throw new TypeError("successPath must be a fixed absolute same-origin path");
   }
 
@@ -99,42 +94,8 @@ export function createOAuth2<User extends AuthUser, Profile = Record<string, unk
     throw new RangeError("transactionTtlSeconds must be between 1 and 3600");
   }
 
-  const cookie = (name: string, state: string, maxAge: number): string =>
-    `${name}=${state}; Path=/; Max-Age=${maxAge}; Secure; HttpOnly; SameSite=Lax`;
-  const clearCookie = (name: string): string =>
-    `${name}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax`;
-
-  const readStateCookie = (request: Request, name: string): string | null => {
-    let found: string | null = null;
-    for (const value of (request.headers.get("cookie") ?? "").split(";")) {
-      const pair = value.trim();
-      const equals = pair.indexOf("=");
-      if (equals < 0 || pair.slice(0, equals) !== name) continue;
-      if (found !== null) return null;
-      found = pair.slice(equals + 1);
-    }
-    return found;
-  };
-
   const callbackRequestUrl = (request: Request): URL | null => {
-    const host = request.headers.get("host");
-    if (host) {
-      try {
-        const requestAuthority = new URL(`https://${host}`);
-        if (
-          requestAuthority.host !== callbackUrl.host ||
-          requestAuthority.username ||
-          requestAuthority.password ||
-          requestAuthority.pathname !== "/" ||
-          requestAuthority.search ||
-          requestAuthority.hash
-        ) {
-          return null;
-        }
-      } catch {
-        return null;
-      }
-    }
+    if (!callbackHostMatches(request, callbackUrl)) return null;
     const incoming = new URL(request.url);
     if (incoming.pathname !== callbackUrl.pathname) return null;
     const allowed = new Set(["code", "state", "error", "error_description", "error_uri", "scope"]);
@@ -145,47 +106,23 @@ export function createOAuth2<User extends AuthUser, Profile = Record<string, unk
     return incoming;
   };
 
-  const report = async (operation: "start" | "callback" | "cleanup", error: unknown) => {
-    try {
-      await options.onError?.({ operation, error });
-    } catch {
-      /* observer failures do not affect the response */
-    }
-  };
+  const report = async (operation: "start" | "callback" | "cleanup", error: unknown) =>
+    protocolReport(options, operation, error);
 
-  const failure = (headers?: HeadersInit, status = 400) =>
-    new Response("Sign-in failed", {
-      status,
-      headers: {
-        "Cache-Control": "no-store",
-        "Content-Type": "text/plain; charset=utf-8",
-        ...Object.fromEntries(new Headers(headers)),
-      },
-    });
-
-  const rateLimited = async (
+  const rateLimited = (
     action: "oauth2-start" | "oauth2-callback",
     request: Request,
     headers?: Headers,
-  ): Promise<Response | null> => {
-    try {
-      const ip = await options.resolveClientIp(request);
-      const decision = ip
-        ? await options.rateLimiter.check({ action, ip })
-        : { allowed: false, retryAfterSeconds: 60 };
-      if (decision.allowed) return null;
-      const seconds =
-        Number.isSafeInteger(decision.retryAfterSeconds) && decision.retryAfterSeconds! > 0
-          ? decision.retryAfterSeconds!
-          : 60;
-      const responseHeaders = new Headers(headers);
-      responseHeaders.set("Retry-After", String(seconds));
-      return failure(responseHeaders, 429);
-    } catch (error) {
-      await report(action === "oauth2-start" ? "start" : "callback", error);
-      return failure(headers, 503);
-    }
-  };
+  ): Promise<Response | null> =>
+    protocolRateLimited({
+      action,
+      operation: action === "oauth2-start" ? "start" : "callback",
+      request,
+      headers,
+      resolveClientIp: options.resolveClientIp,
+      rateLimiter: options.rateLimiter,
+      observer: options,
+    });
 
   const exchangeToken = async (code: string, codeVerifier: string): Promise<OAuth2Tokens> => {
     const body = new URLSearchParams({
@@ -270,41 +207,41 @@ export function createOAuth2<User extends AuthUser, Profile = Record<string, unk
         const code = callbackRequest?.searchParams.get("code");
         const error = callbackRequest?.searchParams.get("error");
         if (error) {
-          return failure(headers);
+          return protocolFailure(headers);
         }
 
         const name = state ? stateCookieName(state) : null;
-        if (name) headers = new Headers({ "Cache-Control": "no-store", "Set-Cookie": clearCookie(name) });
+        if (name) headers = new Headers({ "Cache-Control": "no-store", "Set-Cookie": clearStateCookie(name) });
         const limited = await rateLimited("oauth2-callback", request, headers);
         if (limited) return limited;
 
         if (!callbackRequest || !state || !code || !name || readStateCookie(request, name) !== state) {
-          return failure(headers);
+          return protocolFailure(headers);
         }
 
         const transaction = await options.transactions.consume({ state, nowMs: Date.now() });
         if (!transaction || transaction.state !== state || transaction.expiresAtMs <= Date.now()) {
-          return failure(headers);
+          return protocolFailure(headers);
         }
 
         const tokens = await exchangeToken(code, transaction.codeVerifier);
         const profile = await getProfile(tokens);
         const user = await options.resolveUser({ profile, tokens, request });
-        if (!user) return failure(headers);
+        if (!user) return protocolFailure(headers);
 
         const sessionResponse = await options.auth.createSessionResponse(request, user.id);
         if (sessionResponse.status !== 200) {
-          return failure(headers, sessionResponse.status >= 500 ? 500 : 400);
+          return protocolFailure(headers, sessionResponse.status >= 500 ? 500 : 400);
         }
 
         const responseHeaders = new Headers(sessionResponse.headers);
-        responseHeaders.append("Set-Cookie", clearCookie(name));
+        responseHeaders.append("Set-Cookie", clearStateCookie(name));
         responseHeaders.set("Location", new URL(options.successPath, callbackUrl.origin).href);
         responseHeaders.set("Cache-Control", "no-store");
         return new Response(null, { status: 303, headers: responseHeaders });
       } catch (error) {
         await report("callback", error);
-        return failure(headers);
+        return protocolFailure(headers);
       }
     }
 
@@ -322,7 +259,7 @@ export function createOAuth2<User extends AuthUser, Profile = Record<string, unk
       if (!name) throw new TypeError("OAuth2 state cannot be used as a cookie selector");
 
       const codeVerifier = randomBase64Url(32);
-      const codeChallenge = await calculatePKCECodeChallenge(codeVerifier);
+      const codeChallenge = await sha256Base64Url(codeVerifier);
 
       await options.transactions.create({
         state,
@@ -345,14 +282,14 @@ export function createOAuth2<User extends AuthUser, Profile = Record<string, unk
         status: 302,
         headers: {
           Location: destination.href,
-          "Set-Cookie": cookie(name, state, ttl),
+          "Set-Cookie": stateCookie(name, state, ttl),
           "Cache-Control": "no-store",
           "Referrer-Policy": "no-referrer",
         },
       });
     } catch (error) {
       await report("start", error);
-      return failure();
+      return protocolFailure();
     }
   };
 

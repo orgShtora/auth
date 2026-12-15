@@ -41,6 +41,28 @@ jobs:
           test "$status" -eq 0
           line_pct="$(grep '^All files' coverage.txt | awk -F'|' '{print $3}' | tr -d ' %')"
           awk -v v="$line_pct" 'BEGIN { if (v + 0 < 85) { print "line coverage " v "% is below the 85% floor"; exit 1 } }'
+          # Per-file floors: each module may not regress below its verified level.
+          # Raise a floor only alongside new tests that honestly cover the module.
+          floor_check=$(awk -F'|' '{
+            gsub(/^ +| +$/, "", $1)
+            gsub(/\\/, "/", $1)
+            pct = $3 + 0
+            floor = 0
+            if ($1 == "src/auth.ts") floor = 93
+            else if ($1 == "src/oauth2.ts") floor = 79
+            else if ($1 == "src/oidc.ts") floor = 90
+            else if ($1 == "src/postgres.ts") floor = 47
+            else if ($1 == "src/protocol-helpers.ts") floor = 79
+            else if ($1 == "src/steam.ts") floor = 86
+            else if ($1 == "src/webauthn.ts") floor = 89
+            else if ($1 == "src/request.ts") floor = 96
+            else if ($1 == "src/cookies.ts" || $1 == "src/crypto.ts" || $1 == "src/totp.ts" || $1 == "src/index.ts") floor = 100
+            if (floor > 0 && pct < floor) { printf "%s line coverage %.2f%% is below the %d%% floor\n", $1, pct, floor }
+          }' coverage.txt)
+          if [ -n "$floor_check" ]; then
+            echo "$floor_check"
+            exit 1
+          fi
 
       - name: Typecheck
         run: bun run typecheck
@@ -70,7 +92,7 @@ jobs:
           cd "$consumer_dir"
           npm init --yes >/dev/null
           npm install --no-audit --no-fund "$pack_dir/$package_file" @cloudflare/workers-types@5.20261209.1 pg@8.23.1 openid-client@6.0.0 @simplewebauthn/server@14.0.3
-          node --input-type=module -e 'for (const specifier of ["@shtora/auth", "@shtora/auth/oidc", "@shtora/auth/oauth2", "@shtora/auth/steam", "@shtora/auth/webauthn", "@shtora/auth/d1", "@shtora/auth/postgres"]) await import(specifier)'
+          node --input-type=module -e 'for (const specifier of ["@shtora/auth", "@shtora/auth/oidc", "@shtora/auth/oauth2", "@shtora/auth/steam", "@shtora/auth/webauthn", "@shtora/auth/totp", "@shtora/auth/d1", "@shtora/auth/postgres"]) await import(specifier)'
 
   postgres:
     runs-on: ubuntu-latest

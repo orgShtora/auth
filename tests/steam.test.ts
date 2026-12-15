@@ -70,6 +70,13 @@ describe("Steam OpenID 2.0 validation & flow", () => {
         successPath: "https://evil.com/phish",
       }),
     ).toThrow("successPath must be a fixed absolute same-origin path");
+
+    expect(() =>
+      createSteamAuth({
+        ...validBase,
+        successPath: "/%2e%2e/admin",
+      }),
+    ).toThrow("successPath must be a fixed absolute same-origin path");
   });
 
   test("start flow redirects to Steam OpenID 2.0 with state cookie", async () => {
